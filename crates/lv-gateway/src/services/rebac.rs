@@ -20,6 +20,34 @@ fn parse_resource_id(resource_id: &str) -> Result<Uuid, Status> {
     Uuid::parse_str(hex).map_err(|_| Status::invalid_argument("invalid resource_id"))
 }
 
+/// Splits lore-server's `resource_name` (the repo path from the remote URL,
+/// e.g. `alice/vault`) into its owner namespace and repo name, and checks the
+/// caller owns that namespace. Returns the bare repo name to store.
+///
+/// Repo names are global on lore-server, so without this check any user could
+/// create repos under someone else's namespace (or squat one before its owner
+/// signs up). The "Missing resource context in resourceName" wording is what
+/// lore-server matches on to give the CLI a readable error.
+fn owned_repo_name<'a>(resource_name: &'a str, caller_username: &str) -> Result<&'a str, Status> {
+    let (owner, name) = resource_name
+        .split_once('/')
+        .filter(|(owner, name)| !owner.is_empty() && !name.is_empty() && !name.contains('/'))
+        .ok_or_else(|| {
+            Status::invalid_argument(
+                "Missing resource context in resourceName: expected <owner>/<repo>",
+            )
+        })?;
+
+    // Organizations will be allowed here once they exist.
+    if owner != caller_username {
+        return Err(Status::permission_denied(format!(
+            "cannot create repositories under '{owner}'"
+        )));
+    }
+
+    Ok(name)
+}
+
 #[tonic::async_trait]
 impl RebacApi for RebacApiImpl {
     async fn create_resource(
@@ -41,9 +69,11 @@ impl RebacApi for RebacApiImpl {
             "rebac: create_resource"
         );
 
+        let name = owned_repo_name(&req.resource_name, &claims.preferred_username)?;
+
         let mut tx = self.state.storage.begin().await.map_err(map_storage_err)?;
 
-        tx.insert_repository(repo_id, claims.sub, &req.resource_name, Visibility::Private)
+        tx.insert_repository(repo_id, claims.sub, name, Visibility::Private)
             .await
             .map_err(map_storage_err)?;
 
@@ -113,7 +143,7 @@ mod tests {
             user_id,
             CreateResourceRequest {
                 resource_id: format!("urc-{}", repo_id.as_simple()),
-                resource_name: "vault".into(),
+                resource_name: "alice/vault".into(),
             },
         )
         .await;
@@ -138,6 +168,52 @@ mod tests {
                 .unwrap(),
             Some(RepoRole::Admin)
         );
+    }
+
+    #[tokio::test]
+    async fn create_resource_rejects_names_outside_callers_namespace() {
+        let state = test_state().await;
+        let user_id = Uuid::new_v4();
+        let mut tx = state.storage.begin().await.unwrap();
+        tx.insert_user(user_id, "alice", "alice@example.com")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let impl_ = RebacApiImpl {
+            state: state.clone(),
+        };
+
+        let cases = [
+            ("bob/vault", tonic::Code::PermissionDenied),
+            ("Alice/vault", tonic::Code::PermissionDenied),
+            ("vault", tonic::Code::InvalidArgument),
+            ("alice/", tonic::Code::InvalidArgument),
+            ("/vault", tonic::Code::InvalidArgument),
+            ("alice/a/b", tonic::Code::InvalidArgument),
+        ];
+
+        for (resource_name, expected) in cases {
+            let request = authed_request(
+                &state,
+                user_id,
+                CreateResourceRequest {
+                    resource_id: format!("urc-{}", Uuid::new_v4().as_simple()),
+                    resource_name: resource_name.into(),
+                },
+            )
+            .await;
+            let err = impl_.create_resource(request).await.unwrap_err();
+            assert_eq!(err.code(), expected, "resource_name {resource_name:?}");
+        }
+
+        // Nothing was registered for alice by the rejected calls.
+        let page = state
+            .storage
+            .list_repositories_by_owner(user_id, 50, None)
+            .await
+            .unwrap();
+        assert!(page.items.is_empty());
     }
 
     #[tokio::test]
