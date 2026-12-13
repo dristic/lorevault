@@ -1,4 +1,5 @@
 use lv_core::models::{AuthSessionState, RepoRole};
+use lv_core::pagination::{clamp_limit, MAX_LIMIT};
 use time::{Duration, OffsetDateTime};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -59,14 +60,15 @@ pub(crate) async fn resolve_repo_permission(
         .await
         .map_err(map_storage_err)?;
 
-    let permissions: Vec<String> = match role {
-        Some(RepoRole::Admin) => vec!["read".into(), "write".into(), "admin".into()],
-        Some(RepoRole::Write) => vec!["read".into(), "write".into()],
-        Some(RepoRole::Read) => vec!["read".into()],
-        None => vec![],
-    };
+    Ok(role.map(role_permissions).unwrap_or_default())
+}
 
-    Ok(permissions)
+fn role_permissions(role: RepoRole) -> Vec<String> {
+    match role {
+        RepoRole::Admin => vec!["read".into(), "write".into(), "admin".into()],
+        RepoRole::Write => vec!["read".into(), "write".into()],
+        RepoRole::Read => vec!["read".into()],
+    }
 }
 
 #[tonic::async_trait]
@@ -125,19 +127,27 @@ impl UrcAuthApi for AuthApiImpl {
         let resource_ids = request.into_inner().resource_id;
 
         // Resource IDs arrive as "urc-{hex}" from the Lore CLI; strip the prefix before parsing.
-        let repos: Vec<Uuid> = resource_ids
-            .iter()
-            .filter_map(|s| {
-                let hex = s.strip_prefix("urc-").unwrap_or(s);
-                Uuid::parse_str(hex).ok()
-            })
-            .collect();
+        //
+        // lore-server takes this token's grants as final, so each one must come
+        // from the caller's actual role. Repos they can't access are left out
+        // rather than failing the exchange: lore-server denies those itself.
+        let mut grants = Vec::new();
+        for resource_id in &resource_ids {
+            let hex = resource_id.strip_prefix("urc-").unwrap_or(resource_id);
+            let Ok(repo_id) = Uuid::parse_str(hex) else {
+                continue;
+            };
+            let permission = resolve_repo_permission(&self.state, repo_id, base_claims.sub).await?;
+            if !permission.is_empty() {
+                grants.push((repo_id, permission));
+            }
+        }
 
         let token_str = lv_auth::jwt::encode_scoped(
             &self.state.jwt,
             base_claims.sub,
             &base_claims.preferred_username,
-            repos,
+            grants,
         )
         .map_err(|e| Status::internal(e.to_string()))?;
         let scoped_claims = lv_auth::jwt::decode(&self.state.jwt, &token_str)
@@ -320,11 +330,48 @@ impl UrcAuthApi for AuthApiImpl {
         Ok(Response::new(response))
     }
 
+    /// Lists every repository the caller holds a role on. lore-server uses this
+    /// to answer `RepositoryList` (`lore repository list`, the desktop client).
     async fn lookup_user_permissions(
         &self,
-        _: Request<LookupUserPermissionsRequest>,
+        request: Request<LookupUserPermissionsRequest>,
     ) -> Result<Response<LookupUserPermissionsResponse>, Status> {
-        Err(Status::unimplemented("not supported"))
+        let claims = extract_claims(request.metadata(), &self.state.jwt)?;
+        let req = request.into_inner();
+
+        // Repositories ("urc") are the only resource type we have.
+        if !matches!(req.resource_filter.as_str(), "" | "urc") {
+            return Ok(Response::new(LookupUserPermissionsResponse {
+                resource_permission: vec![],
+                next_page_token: None,
+            }));
+        }
+
+        // Unset or zero means "no limit", so serve the largest page we allow;
+        // callers follow next_page_token for the rest.
+        let limit = match req.page_size.and_then(|size| u32::try_from(size).ok()) {
+            None | Some(0) => MAX_LIMIT,
+            size => clamp_limit(size),
+        };
+        let cursor = req.page_token.as_deref().filter(|token| !token.is_empty());
+        let page = self
+            .state
+            .storage
+            .list_repo_permissions_for_user(claims.sub, limit, cursor)
+            .await
+            .map_err(map_storage_err)?;
+
+        Ok(Response::new(LookupUserPermissionsResponse {
+            resource_permission: page
+                .items
+                .into_iter()
+                .map(|(repo_id, role)| ResourcePermission {
+                    resource_id: format!("urc-{}", repo_id.as_simple()),
+                    permission: role_permissions(role),
+                })
+                .collect(),
+            next_page_token: page.next_cursor,
+        }))
     }
 
     async fn get_user_info(
@@ -498,5 +545,167 @@ mod tests {
             .into_inner();
 
         assert_eq!(response.user_token.unwrap().user_id, user_id.to_string());
+    }
+
+    /// Exchanges `user_id`'s identity token for one scoped to `repo_ids` and
+    /// returns the `(resource_id, permissions)` pairs the new token grants.
+    async fn exchanged_grants(
+        state: &GatewayState,
+        user_id: Uuid,
+        repo_ids: &[Uuid],
+    ) -> Vec<(String, Vec<String>)> {
+        let token = lv_auth::jwt::encode(&state.jwt, user_id, "someone").unwrap();
+        let mut request = Request::new(ExchangeUserTokenForMultiresourceTokenRequest {
+            resource_id: repo_ids
+                .iter()
+                .map(|id| format!("urc-{}", id.as_simple()))
+                .collect(),
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+
+        let impl_ = AuthApiImpl {
+            state: state.clone(),
+        };
+        let scoped = impl_
+            .exchange_user_token_for_multiresource_token(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .token
+            .unwrap()
+            .user_token;
+        lv_auth::jwt::decode(&state.jwt, &scoped)
+            .unwrap()
+            .resources
+            .into_iter()
+            .map(|r| (r.resource_id, r.permission))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn multiresource_token_only_grants_what_the_caller_holds() {
+        let state = test_state().await;
+        let (owner, reader, stranger) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let repo_id = Uuid::new_v4();
+
+        let mut tx = state.storage.begin().await.unwrap();
+        for (id, name) in [(owner, "alice"), (reader, "bob"), (stranger, "mallory")] {
+            tx.insert_user(id, name, &format!("{name}@example.com"))
+                .await
+                .unwrap();
+        }
+        tx.insert_repository(
+            repo_id,
+            owner,
+            "vault",
+            lv_core::models::Visibility::Private,
+        )
+        .await
+        .unwrap();
+        tx.insert_repo_permission(repo_id, owner, RepoRole::Admin)
+            .await
+            .unwrap();
+        tx.insert_repo_permission(repo_id, reader, RepoRole::Read)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let resource = format!("urc-{}", repo_id.as_simple());
+        assert_eq!(
+            exchanged_grants(&state, owner, &[repo_id]).await,
+            vec![(
+                resource.clone(),
+                vec!["read".into(), "write".into(), "admin".into()]
+            )]
+        );
+        // A read-only collaborator must not be handed write access.
+        assert_eq!(
+            exchanged_grants(&state, reader, &[repo_id]).await,
+            vec![(resource, vec!["read".to_string()])]
+        );
+        // Neither strangers nor unknown repos get any grant at all.
+        assert!(exchanged_grants(&state, stranger, &[repo_id])
+            .await
+            .is_empty());
+        assert!(exchanged_grants(&state, owner, &[Uuid::new_v4()])
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn lookup_user_permissions_pages_through_only_the_callers_repos() {
+        let state = test_state().await;
+        let (alice, bob) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut tx = state.storage.begin().await.unwrap();
+        for (id, name) in [(alice, "alice"), (bob, "bob")] {
+            tx.insert_user(id, name, &format!("{name}@example.com"))
+                .await
+                .unwrap();
+        }
+        let mut alices = Vec::new();
+        for i in 0..5 {
+            let id = Uuid::new_v4();
+            tx.insert_repository(
+                id,
+                alice,
+                &format!("repo-{i}"),
+                lv_core::models::Visibility::Private,
+            )
+            .await
+            .unwrap();
+            tx.insert_repo_permission(id, alice, RepoRole::Admin)
+                .await
+                .unwrap();
+            alices.push(format!("urc-{}", id.as_simple()));
+        }
+        // One of them is shared with bob, read-only.
+        let shared = alices[0].clone();
+        let shared_id = Uuid::parse_str(shared.strip_prefix("urc-").unwrap()).unwrap();
+        tx.insert_repo_permission(shared_id, bob, RepoRole::Read)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        alices.sort();
+
+        let impl_ = AuthApiImpl {
+            state: state.clone(),
+        };
+        let lookup = |user: Uuid, page_size: Option<i32>, page_token: Option<String>| {
+            let token = lv_auth::jwt::encode(&state.jwt, user, "someone").unwrap();
+            let mut request = Request::new(LookupUserPermissionsRequest {
+                resource_filter: "urc".into(),
+                context_filter: None,
+                page_size,
+                page_token,
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            impl_.lookup_user_permissions(request)
+        };
+
+        let mut seen = Vec::new();
+        let mut page_token = None;
+        loop {
+            let page = lookup(alice, Some(2), page_token)
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(page.resource_permission.len() <= 2);
+            seen.extend(page.resource_permission.into_iter().map(|r| r.resource_id));
+            page_token = page.next_page_token;
+            if page_token.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, alices);
+
+        let bobs = lookup(bob, None, None).await.unwrap().into_inner();
+        assert_eq!(bobs.resource_permission.len(), 1);
+        assert_eq!(bobs.resource_permission[0].resource_id, shared);
+        assert_eq!(bobs.resource_permission[0].permission, vec!["read"]);
+        assert!(bobs.next_page_token.is_none());
     }
 }

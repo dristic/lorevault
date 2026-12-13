@@ -546,6 +546,40 @@ impl Storage for SqliteStorage {
         Ok(role)
     }
 
+    async fn list_repo_permissions_for_user(
+        &self,
+        user_id: Uuid,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<Page<(Uuid, RepoRole)>> {
+        let after: Option<Uuid> = cursor.map(decode_cursor).transpose().map_err(cursor_err)?;
+        let fetch = i64::from(limit) + 1;
+
+        let rows: Vec<(Hyphenated, RepoRole)> = sqlx::query_as(
+            "SELECT repo_id, role FROM repo_permissions \
+             WHERE user_id = ?1 AND (?2 IS NULL OR repo_id > ?2) \
+             ORDER BY repo_id LIMIT ?3",
+        )
+        .bind(user_id.hyphenated())
+        .bind(after.map(Uuid::hyphenated))
+        .bind(fetch)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let mut items: Vec<(Uuid, RepoRole)> = rows
+            .into_iter()
+            .map(|(id, role)| (id.into_uuid(), role))
+            .collect();
+        let next_cursor = if items.len() > limit as usize {
+            items.truncate(limit as usize);
+            items.last().map(|(id, _)| encode_cursor(id))
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+
     async fn set_repo_permission(
         &self,
         repo_id: Uuid,

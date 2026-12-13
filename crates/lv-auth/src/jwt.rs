@@ -9,8 +9,8 @@ use crate::error::{AuthError, Result};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LoreResourcePermission {
-    resource_id: String,
-    permission: Vec<String>,
+    pub resource_id: String,
+    pub permission: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -110,20 +110,25 @@ pub fn encode(config: &JwtConfig, user_id: Uuid, username: &str) -> Result<Strin
         .map_err(|e| AuthError::Internal(e.to_string()))
 }
 
-/// Encode a multiresource token scoped to specific repository IDs.
+/// Encode a token carrying per-repository grants as `(repo_id, permissions)`.
+///
+/// lore-server trusts the `resources` claim as the final answer and does not
+/// call back to check it, so callers must pass only grants the user really
+/// holds. With no grants the claim is omitted, which lore-server treats as an
+/// identity token and checks online.
 pub fn encode_scoped(
     config: &JwtConfig,
     user_id: Uuid,
     username: &str,
-    repos: Vec<Uuid>,
+    grants: Vec<(Uuid, Vec<String>)>,
 ) -> Result<String> {
     let now = OffsetDateTime::now_utc().unix_timestamp();
 
-    let resources = repos
-        .iter()
-        .map(|r| LoreResourcePermission {
-            resource_id: format!("urc-{}", r.as_simple()),
-            permission: vec!["read".to_string(), "write".to_string()],
+    let resources = grants
+        .into_iter()
+        .map(|(repo_id, permission)| LoreResourcePermission {
+            resource_id: format!("urc-{}", repo_id.as_simple()),
+            permission,
         })
         .collect::<Vec<LoreResourcePermission>>();
 
@@ -223,7 +228,8 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
     fn encode_scoped_includes_repo_permissions() {
         let config = test_config(3600);
         let repo_id = Uuid::new_v4();
-        let token = encode_scoped(&config, Uuid::new_v4(), "bob", vec![repo_id]).unwrap();
+        let grants = vec![(repo_id, vec!["read".to_string()])];
+        let token = encode_scoped(&config, Uuid::new_v4(), "bob", grants).unwrap();
 
         let claims = decode(&config, &token).unwrap();
         assert_eq!(claims.resources.len(), 1);
@@ -231,7 +237,7 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
             claims.resources[0].resource_id,
             format!("urc-{}", repo_id.as_simple())
         );
-        assert_eq!(claims.resources[0].permission, vec!["read", "write"]);
+        assert_eq!(claims.resources[0].permission, vec!["read"]);
     }
 
     #[test]

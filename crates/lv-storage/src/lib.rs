@@ -49,6 +49,13 @@ pub trait Storage: Send + Sync + 'static {
         repo_name: &str,
     ) -> Result<Option<Repository>>;
     async fn get_repo_permission(&self, repo_id: Uuid, user_id: Uuid) -> Result<Option<RepoRole>>;
+    /// Every repository `user_id` holds a role on, owned or shared, by repo id.
+    async fn list_repo_permissions_for_user(
+        &self,
+        user_id: Uuid,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<Page<(Uuid, RepoRole)>>;
     /// Grants `role` to `user_id` on `repo_id`, or changes it if the user
     /// already has a permission row for that repo.
     async fn set_repo_permission(&self, repo_id: Uuid, user_id: Uuid, role: RepoRole)
