@@ -17,7 +17,13 @@ pub struct RebacApiImpl {
 
 fn parse_resource_id(resource_id: &str) -> Result<Uuid, Status> {
     let hex = resource_id.strip_prefix("urc-").unwrap_or(resource_id);
-    Uuid::parse_str(hex).map_err(|_| Status::invalid_argument("invalid resource_id"))
+    let id = Uuid::parse_str(hex).map_err(|_| Status::invalid_argument("invalid resource_id"))?;
+    // lore-server keeps its global repo name -> id mapping under the zero id.
+    // Anyone holding a role on it could repoint other users' repositories.
+    if id.is_nil() {
+        return Err(Status::invalid_argument("invalid resource_id"));
+    }
+    Ok(id)
 }
 
 /// Splits lore-server's `resource_name` (the repo path from the remote URL,
@@ -214,6 +220,34 @@ mod tests {
             .await
             .unwrap();
         assert!(page.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_resource_rejects_the_zero_id() {
+        let state = test_state().await;
+        let user_id = Uuid::new_v4();
+        let mut tx = state.storage.begin().await.unwrap();
+        tx.insert_user(user_id, "alice", "alice@example.com")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let request = authed_request(
+            &state,
+            user_id,
+            CreateResourceRequest {
+                resource_id: format!("urc-{}", Uuid::nil().as_simple()),
+                resource_name: "alice/vault".into(),
+            },
+        )
+        .await;
+        let err = RebacApiImpl {
+            state: state.clone(),
+        }
+        .create_resource(request)
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]
