@@ -38,12 +38,12 @@ async fn register_then_authenticate_succeeds() {
         .await
         .unwrap();
 
-    let authed_id = provider
+    let authed = provider
         .authenticate_with_password("alice", "correct-horse-battery")
         .await
         .unwrap();
 
-    assert_eq!(user_id, authed_id);
+    assert_eq!(user_id, authed.id);
 }
 
 #[tokio::test]
@@ -54,12 +54,12 @@ async fn authenticate_by_email_also_works() {
         .await
         .unwrap();
 
-    let authed_id = provider
+    let authed = provider
         .authenticate_with_password("alice@example.com", "correct-horse-battery")
         .await
         .unwrap();
 
-    assert!(!authed_id.is_nil());
+    assert!(!authed.id.is_nil());
 }
 
 #[tokio::test]
@@ -132,11 +132,11 @@ async fn change_password_requires_current_password() {
         .await
         .unwrap();
 
-    let authed_id = provider
+    let authed = provider
         .authenticate_with_password("alice", "new-password-123")
         .await
         .unwrap();
-    assert_eq!(authed_id, user_id);
+    assert_eq!(authed.id, user_id);
 }
 
 #[tokio::test]
@@ -152,11 +152,11 @@ async fn reset_password_does_not_require_current_password() {
         .await
         .unwrap();
 
-    let authed_id = provider
+    let authed = provider
         .authenticate_with_password("alice", "brand-new-password")
         .await
         .unwrap();
-    assert_eq!(authed_id, user_id);
+    assert_eq!(authed.id, user_id);
 
     // Old password no longer works.
     let result = provider
@@ -179,11 +179,11 @@ async fn ensure_default_admin_is_idempotent() {
         .await
         .unwrap();
 
-    let user_id = provider
+    let user = provider
         .authenticate_with_password("admin", "lorevault-admin-pw")
         .await
         .unwrap();
-    assert!(!user_id.is_nil());
+    assert!(user.is_admin);
 }
 
 #[tokio::test]
@@ -201,7 +201,7 @@ async fn generic_provider_register_reads_password_from_json() {
         .await
         .unwrap();
 
-    let authed_id = provider
+    let authed = provider
         .authenticate(serde_json::json!({
             "login": "carol",
             "password": "correct-horse-battery",
@@ -209,5 +209,5 @@ async fn generic_provider_register_reads_password_from_json() {
         .await
         .unwrap();
 
-    assert_eq!(user_id, authed_id);
+    assert_eq!(user_id, authed.id);
 }

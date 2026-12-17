@@ -153,6 +153,9 @@ pub trait StorageTx: Send {
         is_admin: bool,
         must_change_password: bool,
     ) -> Result<()>;
+    /// Invalidates every login token `user_id` has been issued so far, and
+    /// returns the session version that new ones need.
+    async fn revoke_logins(&mut self, user_id: Uuid) -> Result<i64>;
 
     async fn commit(&mut self) -> Result<()>;
 }

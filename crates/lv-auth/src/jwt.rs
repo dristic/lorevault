@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use lv_core::models::User;
+
 use crate::error::{AuthError, Result};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -41,6 +43,18 @@ pub struct Claims {
     /// pushes to other people. Only for tokens LoreVault keeps to itself.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub is_service_account: bool,
+    /// The user's `session_version` when this was issued. Absent from older
+    /// tokens, which count as version 0.
+    #[serde(default)]
+    pub session_version: i64,
+}
+
+impl Claims {
+    /// Whether `user`, as currently stored, is still signed in with this token.
+    /// `decode` can't tell: it only checks the signature and expiry.
+    pub fn is_current_for(&self, user: &User) -> bool {
+        self.sub == user.id && self.session_version == user.session_version
+    }
 }
 
 pub struct JwtConfig {
@@ -98,7 +112,13 @@ impl JwtConfig {
     }
 }
 
-pub fn encode(config: &JwtConfig, user_id: Uuid, username: &str) -> Result<String> {
+/// Encode a login token, good until it expires or `session_version` moves on.
+pub fn encode(
+    config: &JwtConfig,
+    user_id: Uuid,
+    username: &str,
+    session_version: i64,
+) -> Result<String> {
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let claims = Claims {
         iss: config.issuer.clone(),
@@ -112,6 +132,7 @@ pub fn encode(config: &JwtConfig, user_id: Uuid, username: &str) -> Result<Strin
         resources: vec![],
         idp: String::new(),
         is_service_account: false,
+        session_version,
     };
 
     let mut header = Header::new(Algorithm::RS256);
@@ -130,6 +151,7 @@ pub fn encode_scoped(
     config: &JwtConfig,
     user_id: Uuid,
     username: &str,
+    session_version: i64,
     grants: Vec<(Uuid, Vec<String>)>,
 ) -> Result<String> {
     let now = OffsetDateTime::now_utc().unix_timestamp();
@@ -154,6 +176,7 @@ pub fn encode_scoped(
         resources,
         idp: String::new(),
         is_service_account: false,
+        session_version,
     };
 
     let mut header = Header::new(Algorithm::RS256);
@@ -186,6 +209,8 @@ pub fn encode_service(
         }],
         idp: String::new(),
         is_service_account: true,
+        // Only lore-server sees these, and it doesn't check the version.
+        session_version: 0,
     };
 
     let mut header = Header::new(Algorithm::RS256);
@@ -259,7 +284,7 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
     fn encode_then_decode_roundtrips_claims() {
         let config = test_config(3600);
         let user_id = Uuid::new_v4();
-        let token = encode(&config, user_id, "alice").unwrap();
+        let token = encode(&config, user_id, "alice", 0).unwrap();
 
         let claims = decode(&config, &token).unwrap();
         assert_eq!(claims.sub, user_id);
@@ -274,7 +299,7 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
         let config = test_config(3600);
         let repo_id = Uuid::new_v4();
         let grants = vec![(repo_id, vec!["read".to_string()])];
-        let token = encode_scoped(&config, Uuid::new_v4(), "bob", grants).unwrap();
+        let token = encode_scoped(&config, Uuid::new_v4(), "bob", 0, grants).unwrap();
 
         let claims = decode(&config, &token).unwrap();
         assert_eq!(claims.resources.len(), 1);
@@ -293,8 +318,8 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
         let service = encode_service(&config, user, repo, 60).unwrap();
         assert!(decode(&config, &service).unwrap().is_service_account);
 
-        let scoped = encode_scoped(&config, user, "bob", vec![(repo, vec![])]).unwrap();
-        for token in [encode(&config, user, "bob").unwrap(), scoped] {
+        let scoped = encode_scoped(&config, user, "bob", 0, vec![(repo, vec![])]).unwrap();
+        for token in [encode(&config, user, "bob", 0).unwrap(), scoped] {
             assert!(!decode(&config, &token).unwrap().is_service_account);
         }
     }
@@ -304,7 +329,7 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
         // jsonwebtoken applies a default 60s leeway around `exp`, so the
         // token must be expired by more than that to be rejected.
         let config = test_config(-120);
-        let token = encode(&config, Uuid::new_v4(), "alice").unwrap();
+        let token = encode(&config, Uuid::new_v4(), "alice", 0).unwrap();
 
         assert!(matches!(
             decode(&config, &token),
@@ -318,7 +343,7 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
         let mut issuer_b = test_config(3600);
         issuer_b.issuer = "https://other.test".into();
 
-        let token = encode(&issuer_a, Uuid::new_v4(), "alice").unwrap();
+        let token = encode(&issuer_a, Uuid::new_v4(), "alice", 0).unwrap();
         assert!(matches!(
             decode(&issuer_b, &token),
             Err(AuthError::TokenInvalid)
@@ -328,7 +353,7 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
     #[test]
     fn decode_rejects_tampered_token() {
         let config = test_config(3600);
-        let mut token = encode(&config, Uuid::new_v4(), "alice").unwrap();
+        let mut token = encode(&config, Uuid::new_v4(), "alice", 0).unwrap();
         token.push('x');
 
         assert!(decode(&config, &token).is_err());

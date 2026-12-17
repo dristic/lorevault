@@ -82,6 +82,7 @@ fn row_to_user(
     email: String,
     is_admin: bool,
     must_change_password: bool,
+    session_version: i64,
     created_at: OffsetDateTime,
 ) -> User {
     User {
@@ -90,6 +91,7 @@ fn row_to_user(
         email,
         is_admin,
         must_change_password,
+        session_version,
         created_at,
     }
 }
@@ -128,8 +130,8 @@ impl SqliteStorage {
 #[async_trait]
 impl Storage for SqliteStorage {
     async fn get_user_by_id(&self, id: Uuid) -> Result<Option<User>> {
-        let row: Option<(Hyphenated, String, String, bool, bool, OffsetDateTime)> = sqlx::query_as(
-            "SELECT id, username, email, is_admin, must_change_password, created_at FROM users WHERE id = ?",
+        let row: Option<(Hyphenated, String, String, bool, bool, i64, OffsetDateTime)> = sqlx::query_as(
+            "SELECT id, username, email, is_admin, must_change_password, session_version, created_at FROM users WHERE id = ?",
         )
         .bind(id.hyphenated())
         .fetch_optional(&self.pool)
@@ -137,13 +139,14 @@ impl Storage for SqliteStorage {
         .map_err(map_sqlx_err)?;
 
         Ok(row.map(
-            |(id, username, email, is_admin, must_change_password, created_at)| {
+            |(id, username, email, is_admin, must_change_password, session_version, created_at)| {
                 row_to_user(
                     id,
                     username,
                     email,
                     is_admin,
                     must_change_password,
+                    session_version,
                     created_at,
                 )
             },
@@ -151,8 +154,8 @@ impl Storage for SqliteStorage {
     }
 
     async fn get_user_by_username(&self, username: &str) -> Result<Option<User>> {
-        let row: Option<(Hyphenated, String, String, bool, bool, OffsetDateTime)> = sqlx::query_as(
-            "SELECT id, username, email, is_admin, must_change_password, created_at FROM users WHERE username = ?",
+        let row: Option<(Hyphenated, String, String, bool, bool, i64, OffsetDateTime)> = sqlx::query_as(
+            "SELECT id, username, email, is_admin, must_change_password, session_version, created_at FROM users WHERE username = ?",
         )
         .bind(username)
         .fetch_optional(&self.pool)
@@ -160,13 +163,14 @@ impl Storage for SqliteStorage {
         .map_err(map_sqlx_err)?;
 
         Ok(row.map(
-            |(id, username, email, is_admin, must_change_password, created_at)| {
+            |(id, username, email, is_admin, must_change_password, session_version, created_at)| {
                 row_to_user(
                     id,
                     username,
                     email,
                     is_admin,
                     must_change_password,
+                    session_version,
                     created_at,
                 )
             },
@@ -177,8 +181,8 @@ impl Storage for SqliteStorage {
         let after: Option<String> = cursor.map(decode_cursor).transpose().map_err(cursor_err)?;
         let fetch = i64::from(limit) + 1;
 
-        let rows: Vec<(Hyphenated, String, String, bool, bool, OffsetDateTime)> = sqlx::query_as(
-            "SELECT id, username, email, is_admin, must_change_password, created_at FROM users \
+        let rows: Vec<(Hyphenated, String, String, bool, bool, i64, OffsetDateTime)> = sqlx::query_as(
+            "SELECT id, username, email, is_admin, must_change_password, session_version, created_at FROM users \
              WHERE ?1 IS NULL OR username > ?1 \
              ORDER BY username LIMIT ?2",
         )
@@ -191,13 +195,22 @@ impl Storage for SqliteStorage {
         let mut users: Vec<User> = rows
             .into_iter()
             .map(
-                |(id, username, email, is_admin, must_change_password, created_at)| {
+                |(
+                    id,
+                    username,
+                    email,
+                    is_admin,
+                    must_change_password,
+                    session_version,
+                    created_at,
+                )| {
                     row_to_user(
                         id,
                         username,
                         email,
                         is_admin,
                         must_change_password,
+                        session_version,
                         created_at,
                     )
                 },
@@ -230,8 +243,8 @@ impl Storage for SqliteStorage {
         provider: &str,
         login: &str,
     ) -> Result<Option<(User, String)>> {
-        let row: Option<(Hyphenated, String, String, bool, bool, OffsetDateTime, String)> = sqlx::query_as(
-            r#"SELECT u.id, u.username, u.email, u.is_admin, u.must_change_password, u.created_at, ui.credential_json
+        let row: Option<(Hyphenated, String, String, bool, bool, i64, OffsetDateTime, String)> = sqlx::query_as(
+            r#"SELECT u.id, u.username, u.email, u.is_admin, u.must_change_password, u.session_version, u.created_at, ui.credential_json
                FROM user_identities ui
                JOIN users u ON u.id = ui.user_id
                WHERE ui.provider = ?
@@ -245,7 +258,16 @@ impl Storage for SqliteStorage {
         .map_err(map_sqlx_err)?;
 
         Ok(row.map(
-            |(id, username, email, is_admin, must_change_password, created_at, credential_json)| {
+            |(
+                id,
+                username,
+                email,
+                is_admin,
+                must_change_password,
+                session_version,
+                created_at,
+                credential_json,
+            )| {
                 (
                     row_to_user(
                         id,
@@ -253,6 +275,7 @@ impl Storage for SqliteStorage {
                         email,
                         is_admin,
                         must_change_password,
+                        session_version,
                         created_at,
                     ),
                     credential_json,
@@ -280,8 +303,8 @@ impl Storage for SqliteStorage {
     }
 
     async fn find_user_by_token_hash(&self, token_hash: &str) -> Result<Option<User>> {
-        let row: Option<(Hyphenated, String, String, bool, bool, OffsetDateTime)> = sqlx::query_as(
-            r#"SELECT u.id, u.username, u.email, u.is_admin, u.must_change_password, u.created_at
+        let row: Option<(Hyphenated, String, String, bool, bool, i64, OffsetDateTime)> = sqlx::query_as(
+            r#"SELECT u.id, u.username, u.email, u.is_admin, u.must_change_password, u.session_version, u.created_at
                FROM api_tokens t
                JOIN users u ON u.id = t.user_id
                WHERE t.token_hash = ?"#,
@@ -292,13 +315,14 @@ impl Storage for SqliteStorage {
         .map_err(map_sqlx_err)?;
 
         Ok(row.map(
-            |(id, username, email, is_admin, must_change_password, created_at)| {
+            |(id, username, email, is_admin, must_change_password, session_version, created_at)| {
                 row_to_user(
                     id,
                     username,
                     email,
                     is_admin,
                     must_change_password,
+                    session_version,
                     created_at,
                 )
             },
@@ -885,6 +909,18 @@ impl StorageTx for SqliteStorageTx {
             .await
             .map_err(map_sqlx_err)?;
         Ok(())
+    }
+
+    async fn revoke_logins(&mut self, user_id: Uuid) -> Result<i64> {
+        let conn = self.conn()?;
+        sqlx::query_scalar(
+            "UPDATE users SET session_version = session_version + 1 WHERE id = ? \
+             RETURNING session_version",
+        )
+        .bind(user_id.hyphenated())
+        .fetch_one(conn)
+        .await
+        .map_err(map_sqlx_err)
     }
 
     async fn commit(&mut self) -> Result<()> {

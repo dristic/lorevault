@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use tracing::instrument;
 use uuid::Uuid;
 
+use lv_core::models::User;
 use lv_storage::Storage;
 
 use crate::{
@@ -60,7 +61,7 @@ impl PasswordProvider {
         &self,
         login: &str,
         password_str: &str,
-    ) -> Result<Uuid> {
+    ) -> Result<User> {
         let (user, cred_str) = self
             .storage
             .get_user_identity_by_login("password", login)
@@ -76,7 +77,7 @@ impl PasswordProvider {
 
         password::verify(password_str, stored_hash)?;
 
-        Ok(user.id)
+        Ok(user)
     }
 
     /// Verifies `current_password`, then replaces the stored hash and clears
@@ -88,7 +89,7 @@ impl PasswordProvider {
         user_id: Uuid,
         current_password: &str,
         new_password: &str,
-    ) -> Result<()> {
+    ) -> Result<User> {
         validate::password(new_password)?;
 
         let user = self
@@ -119,9 +120,14 @@ impl PasswordProvider {
         tx.update_user_credential(user_id, "password", &credential)
             .await?;
         tx.set_admin_flags(user_id, user.is_admin, false).await?;
+        let session_version = tx.revoke_logins(user_id).await?;
         tx.commit().await?;
 
-        Ok(())
+        Ok(User {
+            must_change_password: false,
+            session_version,
+            ..user
+        })
     }
 
     /// Sets a new password without verifying the old one, and forces the
@@ -144,6 +150,7 @@ impl PasswordProvider {
         tx.update_user_credential(user_id, "password", &credential)
             .await?;
         tx.set_admin_flags(user_id, user.is_admin, true).await?;
+        tx.revoke_logins(user_id).await?;
         tx.commit().await?;
 
         Ok(())
@@ -203,7 +210,7 @@ impl AuthProvider for PasswordProvider {
             .await
     }
 
-    async fn authenticate(&self, credentials: Value) -> Result<Uuid> {
+    async fn authenticate(&self, credentials: Value) -> Result<User> {
         let login = credentials["login"]
             .as_str()
             .ok_or_else(|| AuthError::Validation("login is required".into()))?;
@@ -218,7 +225,7 @@ impl AuthProvider for PasswordProvider {
         user_id: Uuid,
         current_password: &str,
         new_password: &str,
-    ) -> Result<()> {
+    ) -> Result<User> {
         self.change_password_impl(user_id, current_password, new_password)
             .await
     }

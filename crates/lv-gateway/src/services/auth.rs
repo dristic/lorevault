@@ -33,7 +33,7 @@ fn make_user_token(claims: &lv_auth::jwt::Claims, token_str: String) -> UserToke
     }
 }
 
-pub(crate) fn extract_claims(
+fn extract_claims(
     meta: &tonic::metadata::MetadataMap,
     config: &lv_auth::jwt::JwtConfig,
 ) -> Result<lv_auth::jwt::Claims, Status> {
@@ -47,6 +47,32 @@ pub(crate) fn extract_claims(
         lv_auth::error::AuthError::TokenExpired => Status::unauthenticated("token expired"),
         _ => Status::unauthenticated("invalid token"),
     })
+}
+
+/// The claims of the login token a request was made with, as long as its user
+/// hasn't been signed out since.
+pub(crate) async fn authenticate(
+    state: &GatewayState,
+    meta: &tonic::metadata::MetadataMap,
+) -> Result<lv_auth::jwt::Claims, Status> {
+    let claims = extract_claims(meta, &state.jwt)?;
+    require_current(state, &claims).await?;
+    Ok(claims)
+}
+
+async fn require_current(
+    state: &GatewayState,
+    claims: &lv_auth::jwt::Claims,
+) -> Result<(), Status> {
+    let user = state
+        .storage
+        .get_user_by_id(claims.sub)
+        .await
+        .map_err(map_storage_err)?;
+    match user {
+        Some(user) if claims.is_current_for(&user) => Ok(()),
+        _ => Err(Status::unauthenticated("signed out, log in again")),
+    }
 }
 
 pub(crate) async fn resolve_repo_permission(
@@ -102,10 +128,14 @@ impl UrcAuthApi for AuthApiImpl {
             .await
             .map_err(map_storage_err)?
             .ok_or_else(|| Status::unauthenticated("invalid api key"))?;
-        let (user_id, username) = (user.id, user.username);
 
-        let token_str = lv_auth::jwt::encode(&self.state.jwt, user_id, &username)
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let token_str = lv_auth::jwt::encode(
+            &self.state.jwt,
+            user.id,
+            &user.username,
+            user.session_version,
+        )
+        .map_err(|e| Status::internal(e.to_string()))?;
         let claims = lv_auth::jwt::decode(&self.state.jwt, &token_str)
             .map_err(|_| Status::internal("failed to decode freshly issued token"))?;
 
@@ -123,7 +153,7 @@ impl UrcAuthApi for AuthApiImpl {
         &self,
         request: Request<ExchangeUserTokenForMultiresourceTokenRequest>,
     ) -> Result<Response<ExchangeUserTokenForMultiresourceTokenResponse>, Status> {
-        let base_claims = extract_claims(request.metadata(), &self.state.jwt)?;
+        let base_claims = authenticate(&self.state, request.metadata()).await?;
         let resource_ids = request.into_inner().resource_id;
 
         // Resource IDs arrive as "urc-{hex}" from the Lore CLI; strip the prefix before parsing.
@@ -147,6 +177,7 @@ impl UrcAuthApi for AuthApiImpl {
             &self.state.jwt,
             base_claims.sub,
             &base_claims.preferred_username,
+            base_claims.session_version,
             grants,
         )
         .map_err(|e| Status::internal(e.to_string()))?;
@@ -261,10 +292,14 @@ impl UrcAuthApi for AuthApiImpl {
                     .await
                     .map_err(map_storage_err)?
                     .ok_or_else(|| Status::unauthenticated("invalid api key"))?;
-                let (user_id, username) = (user.id, user.username);
 
-                let token_str = lv_auth::jwt::encode(&self.state.jwt, user_id, &username)
-                    .map_err(|e| Status::internal(e.to_string()))?;
+                let token_str = lv_auth::jwt::encode(
+                    &self.state.jwt,
+                    user.id,
+                    &user.username,
+                    user.session_version,
+                )
+                .map_err(|e| Status::internal(e.to_string()))?;
                 let claims = lv_auth::jwt::decode(&self.state.jwt, &token_str)
                     .map_err(|_| Status::internal("failed to decode freshly issued token"))?;
 
@@ -283,15 +318,16 @@ impl UrcAuthApi for AuthApiImpl {
         &self,
         request: Request<CheckUserPermissionRequest>,
     ) -> Result<Response<CheckUserPermissionResponse>, Status> {
-        let claims = extract_claims(request.metadata(), &self.state.jwt)?;
+        let claims = authenticate(&self.state, request.metadata()).await?;
         let req = request.into_inner();
 
         let user_id = match req.target_user.and_then(|t| t.user) {
             // Asking for permissions for a different token than the claims.
             Some(target_user::User::UserToken(token)) => {
-                lv_auth::jwt::decode(&self.state.jwt, &token)
-                    .map_err(|_| Status::unauthenticated("invalid user token"))?
-                    .sub
+                let target = lv_auth::jwt::decode(&self.state.jwt, &token)
+                    .map_err(|_| Status::unauthenticated("invalid user token"))?;
+                require_current(&self.state, &target).await?;
+                target.sub
             }
             // Asking for permissions on behalf of this request's user.
             None => claims.sub,
@@ -336,7 +372,7 @@ impl UrcAuthApi for AuthApiImpl {
         &self,
         request: Request<LookupUserPermissionsRequest>,
     ) -> Result<Response<LookupUserPermissionsResponse>, Status> {
-        let claims = extract_claims(request.metadata(), &self.state.jwt)?;
+        let claims = authenticate(&self.state, request.metadata()).await?;
         let req = request.into_inner();
 
         // Repositories ("urc") are the only resource type we have.
@@ -478,7 +514,7 @@ mod tests {
     fn extract_claims_accepts_valid_bearer_token() {
         let config = test_jwt_config(3600);
         let user_id = Uuid::new_v4();
-        let token = lv_auth::jwt::encode(&config, user_id, "alice").unwrap();
+        let token = lv_auth::jwt::encode(&config, user_id, "alice", 0).unwrap();
 
         let mut meta = MetadataMap::new();
         meta.insert("authorization", format!("Bearer {token}").parse().unwrap());
@@ -492,7 +528,7 @@ mod tests {
         // jsonwebtoken applies a default 60s leeway around `exp`, so the
         // token must be expired by more than that to be rejected.
         let config = test_jwt_config(-120);
-        let token = lv_auth::jwt::encode(&config, Uuid::new_v4(), "alice").unwrap();
+        let token = lv_auth::jwt::encode(&config, Uuid::new_v4(), "alice", 0).unwrap();
 
         let mut meta = MetadataMap::new();
         meta.insert("authorization", format!("Bearer {token}").parse().unwrap());
@@ -500,6 +536,87 @@ mod tests {
         let err = extract_claims(&meta, &config).unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
         assert_eq!(err.message(), "token expired");
+    }
+
+    #[tokio::test]
+    async fn revoked_logins_are_refused_but_api_keys_still_work() {
+        let state = test_state().await;
+        let user = Uuid::new_v4();
+        let repo = Uuid::new_v4();
+        let mut tx = state.storage.begin().await.unwrap();
+        tx.insert_user(user, "alice", "alice@example.com")
+            .await
+            .unwrap();
+        tx.insert_repository(repo, user, "vault", lv_core::models::Visibility::Private)
+            .await
+            .unwrap();
+        tx.insert_repo_permission(repo, user, RepoRole::Admin)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let (key, hash) = lv_auth::token::generate_api_token();
+        state
+            .storage
+            .insert_api_token(Uuid::new_v4(), user, "ci", &hash)
+            .await
+            .unwrap();
+        let api = AuthApiImpl {
+            state: state.clone(),
+        };
+
+        // Trades a token for one scoped to the repo, like the Lore CLI does.
+        let exchange = async |token: &str| {
+            let mut request = Request::new(ExchangeUserTokenForMultiresourceTokenRequest {
+                resource_id: vec![format!("urc-{}", repo.as_simple())],
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            api.exchange_user_token_for_multiresource_token(request)
+                .await
+                .map(|r| r.into_inner().token.unwrap().user_token)
+        };
+
+        let login = lv_auth::jwt::encode(&state.jwt, user, "alice", 0).unwrap();
+        let scoped = exchange(&login).await.unwrap();
+
+        let mut tx = state.storage.begin().await.unwrap();
+        tx.revoke_logins(user).await.unwrap();
+        tx.commit().await.unwrap();
+
+        // A repo token mustn't be a way to get fresh ones either.
+        for token in [&login, &scoped] {
+            let err = exchange(token).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        }
+
+        // lore-server asks about a login on the user's behalf.
+        let fresh = api
+            .exchange_api_key_for_user_token(Request::new(ExchangeApiKeyForUserTokenRequest {
+                api_key: key,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .user_token
+            .unwrap()
+            .user_token;
+        for (target, allowed) in [(&login, false), (&fresh, true)] {
+            let mut request = Request::new(CheckUserPermissionRequest {
+                target_user: Some(crate::proto::auth_api::TargetUser {
+                    user: Some(target_user::User::UserToken(target.clone())),
+                }),
+                resource_id: vec![format!("urc-{}", repo.as_simple())],
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {fresh}").parse().unwrap());
+            assert_eq!(api.check_user_permission(request).await.is_ok(), allowed);
+        }
+
+        // Tokens traded for a current login are current too.
+        let scoped = exchange(&fresh).await.unwrap();
+        assert!(exchange(&scoped).await.is_ok());
     }
 
     #[tokio::test]
@@ -554,7 +671,7 @@ mod tests {
         user_id: Uuid,
         repo_ids: &[Uuid],
     ) -> Vec<(String, Vec<String>)> {
-        let token = lv_auth::jwt::encode(&state.jwt, user_id, "someone").unwrap();
+        let token = lv_auth::jwt::encode(&state.jwt, user_id, "someone", 0).unwrap();
         let mut request = Request::new(ExchangeUserTokenForMultiresourceTokenRequest {
             resource_id: repo_ids
                 .iter()
@@ -673,7 +790,7 @@ mod tests {
             state: state.clone(),
         };
         let lookup = |user: Uuid, page_size: Option<i32>, page_token: Option<String>| {
-            let token = lv_auth::jwt::encode(&state.jwt, user, "someone").unwrap();
+            let token = lv_auth::jwt::encode(&state.jwt, user, "someone", 0).unwrap();
             let mut request = Request::new(LookupUserPermissionsRequest {
                 resource_filter: "urc".into(),
                 context_filter: None,

@@ -369,7 +369,7 @@ impl Fixture {
     async fn get_api(&self, user: Option<Uuid>, path: &str) -> (StatusCode, Value) {
         let mut request = HttpRequest::get(format!("/api/v1{path}"));
         if let Some(user) = user {
-            let token = jwt::encode(&self.jwt, user, "someone").unwrap();
+            let token = jwt::encode(&self.jwt, user, "someone", 0).unwrap();
             request = request.header("authorization", format!("Bearer {token}"));
         }
         let request = request.body(Body::empty()).unwrap();
@@ -377,6 +377,34 @@ impl Fixture {
         let status = response.status();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn post_api(&self, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let request = HttpRequest::post(format!("/api/v1{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    async fn login(&self, password: &str) -> String {
+        let body = json!({"login": "carol", "password": password});
+        let (status, body) = self.post_api("", "/auth/login", body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["token"].as_str().unwrap().to_string()
+    }
+
+    /// Whether the API still accepts a login token.
+    async fn signed_in(&self, token: &str) -> bool {
+        let request = HttpRequest::get("/api/v1/users/me")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        self.app.clone().oneshot(request).await.unwrap().status() == StatusCode::OK
     }
 
     fn claims_seen(&self) -> Vec<Claims> {
@@ -529,6 +557,44 @@ async fn shared_repos_are_listed_and_so_are_their_users() {
             ])
         );
     }
+}
+
+#[tokio::test]
+async fn a_new_password_signs_out_every_other_device() {
+    let f = fixture().await;
+    PasswordProvider::new(f.storage.clone())
+        .register_with_password("carol", "carol@example.com", "first-password")
+        .await
+        .unwrap();
+    let (laptop, phone) = (
+        f.login("first-password").await,
+        f.login("first-password").await,
+    );
+
+    // Getting it wrong changes nothing.
+    let wrong = json!({"current_password": "nope-nope-nope", "new_password": "second-password"});
+    let (status, _) = f.post_api(&laptop, "/auth/password", wrong).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(f.signed_in(&laptop).await && f.signed_in(&phone).await);
+
+    let change = json!({"current_password": "first-password", "new_password": "second-password"});
+    let (status, body) = f.post_api(&laptop, "/auth/password", change).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let laptop_after = body["token"].as_str().unwrap();
+    assert!(!f.signed_in(&phone).await);
+    assert!(!f.signed_in(&laptop).await);
+    assert!(f.signed_in(laptop_after).await);
+    let relogin = f.login("second-password").await;
+    assert!(f.signed_in(&relogin).await);
+
+    let admin = jwt::encode(&f.jwt, f.root, "root", 0).unwrap();
+    let reset = json!({"username": "carol", "new_password": "third-password"});
+    let (status, _) = f.post_api(&admin, "/auth/password/reset", reset).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!f.signed_in(laptop_after).await);
+    assert!(!f.signed_in(&relogin).await);
+    assert!(f.signed_in(&admin).await);
+    assert!(f.signed_in(&f.login("third-password").await).await);
 }
 
 #[tokio::test]

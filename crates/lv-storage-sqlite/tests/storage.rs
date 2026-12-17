@@ -481,6 +481,23 @@ async fn auth_session_lifecycle() {
 }
 
 #[tokio::test]
+async fn revoke_logins_bumps_only_that_users_version() {
+    let storage = test_storage().await;
+    let alice = insert_user(&storage, "alice", "alice@example.com").await;
+    let bob = insert_user(&storage, "bob", "bob@example.com").await;
+
+    for expected in [1, 2] {
+        let mut tx = storage.begin().await.unwrap();
+        assert_eq!(tx.revoke_logins(alice).await.unwrap(), expected);
+        tx.commit().await.unwrap();
+    }
+
+    let version = |user: Option<lv_core::models::User>| user.unwrap().session_version;
+    assert_eq!(version(storage.get_user_by_id(alice).await.unwrap()), 2);
+    assert_eq!(version(storage.get_user_by_id(bob).await.unwrap()), 0);
+}
+
+#[tokio::test]
 async fn set_admin_flags_updates_both_fields() {
     let storage = test_storage().await;
     let user_id = insert_user(&storage, "alice", "alice@example.com").await;

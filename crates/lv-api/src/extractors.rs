@@ -17,7 +17,8 @@ use crate::state::AppState;
 /// ```ignore
 /// async fn my_handler(user: AuthenticatedUser, ...) -> impl IntoResponse { ... }
 /// ```
-/// Returns `401 Unauthorized` if the header is missing, malformed, or the token is expired.
+/// Returns `401 Unauthorized` if the header is missing, malformed, or the token is expired
+/// or from before the user's last password change.
 pub struct AuthenticatedUser {
     pub user_id: Uuid,
     pub is_admin: bool,
@@ -61,6 +62,12 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             .await
             .map_err(|e| rejection(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
             .ok_or_else(|| rejection(StatusCode::UNAUTHORIZED, "user not found"))?;
+        if !claims.is_current_for(&user) {
+            return Err(rejection(
+                StatusCode::UNAUTHORIZED,
+                "signed out because the password was changed",
+            ));
+        }
 
         Ok(user.into())
     }

@@ -8,7 +8,7 @@ use crate::proto::rebac::{
     rebac_api_server::RebacApi, CreateResourceRequest, CreateResourceResponse,
     DeleteResourceRequest, DeleteResourceResponse,
 };
-use crate::services::auth::{extract_claims, resolve_repo_permission};
+use crate::services::auth::{authenticate, resolve_repo_permission};
 use crate::state::GatewayState;
 
 pub struct RebacApiImpl {
@@ -64,7 +64,7 @@ impl RebacApi for RebacApiImpl {
         // register the resource with LoreVault's permission model; the caller's
         // own bearer token identifies who is doing the creating (and therefore
         // who becomes the resource's owner/admin).
-        let claims = extract_claims(request.metadata(), &self.state.jwt)?;
+        let claims = authenticate(&self.state, request.metadata()).await?;
         let req = request.into_inner();
         let repo_id = parse_resource_id(&req.resource_id)?;
 
@@ -97,7 +97,7 @@ impl RebacApi for RebacApiImpl {
         &self,
         request: Request<DeleteResourceRequest>,
     ) -> Result<Response<DeleteResourceResponse>, Status> {
-        let claims = extract_claims(request.metadata(), &self.state.jwt)?;
+        let claims = authenticate(&self.state, request.metadata()).await?;
         let req = request.into_inner();
         let repo_id = parse_resource_id(&req.resource_id)?;
 
@@ -125,7 +125,7 @@ mod tests {
     use crate::test_support::test_state;
 
     async fn authed_request<T>(state: &GatewayState, user_id: Uuid, body: T) -> Request<T> {
-        let token = lv_auth::jwt::encode(&state.jwt, user_id, "alice").unwrap();
+        let token = lv_auth::jwt::encode(&state.jwt, user_id, "alice", 0).unwrap();
         let mut request = Request::new(body);
         request
             .metadata_mut()

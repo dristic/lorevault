@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use lv_core::models::User;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -36,23 +37,26 @@ pub trait AuthProvider: Send + Sync + 'static {
     /// the account is created on first login) should return `Err(AuthError::NotSupported)`.
     async fn register(&self, user: NewUser, credentials: Value) -> Result<Uuid>;
 
-    /// Verify the supplied credentials and return the authenticated user's ID.
-    async fn authenticate(&self, credentials: Value) -> Result<Uuid>;
+    /// Verify the supplied credentials and return the authenticated user, as read
+    /// together with the credentials that were checked.
+    async fn authenticate(&self, credentials: Value) -> Result<User>;
 
     /// Self-service password change: verifies `current_password` before replacing it.
+    /// Signs the user out everywhere, and returns them with the `session_version` to sign in with.
     /// Providers that don't manage passwords (e.g. OAuth) should return `Err(AuthError::NotSupported)`.
     async fn change_password(
         &self,
         user_id: Uuid,
         current_password: &str,
         new_password: &str,
-    ) -> Result<()> {
+    ) -> Result<User> {
         let _ = (user_id, current_password, new_password);
         Err(AuthError::NotSupported)
     }
 
     /// Admin-driven reset: sets a new password without verifying the old one,
     /// and flags the account so the user must change it again on next login.
+    /// Signs the user out everywhere.
     /// Providers that don't manage passwords (e.g. OAuth) should return `Err(AuthError::NotSupported)`.
     async fn reset_password(&self, user_id: Uuid, new_password: &str) -> Result<()> {
         let _ = (user_id, new_password);

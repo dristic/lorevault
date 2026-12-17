@@ -17,6 +17,8 @@ use lv_api_types::auth::{
 };
 use lv_auth::{jwt, provider::NewUser, token as api_token};
 
+use lv_core::models::User;
+
 use crate::{
     error::{ApiError, Result},
     extractors::{AdminUser, AuthenticatedUser},
@@ -46,7 +48,7 @@ pub async fn register(
         .await
         .map_err(ApiError::from)?;
 
-    let token = issue_jwt(&state, user_id, &req.username)?;
+    let token = issue_jwt(&state, user_id, &req.username, 0)?;
     Ok(Json(AuthResponse {
         token,
         user_id,
@@ -56,18 +58,20 @@ pub async fn register(
 
 // ── Change Password ───────────────────────────────────────────────────────────
 
+/// Signs the user out everywhere, and returns a new token so that the device
+/// making the change can stay signed in.
 pub async fn change_password(
     State(state): State<AppState>,
     user: AuthenticatedUser,
     Json(req): Json<ChangePasswordRequest>,
-) -> Result<StatusCode> {
-    state
+) -> Result<Json<AuthResponse>> {
+    let user = state
         .auth
         .change_password(user.user_id, &req.current_password, &req.new_password)
         .await
         .map_err(ApiError::from)?;
 
-    Ok(StatusCode::NO_CONTENT)
+    login_response(&state, &user)
 }
 
 pub async fn reset_password(
@@ -96,24 +100,13 @@ pub async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<AuthResponse>> {
-    let user_id = state
+    let user = state
         .auth
         .authenticate(json!({ "login": req.login, "password": req.password }))
         .await
         .map_err(ApiError::from)?;
 
-    let user = state
-        .storage
-        .get_user_by_id(user_id)
-        .await?
-        .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("authenticated user not found")))?;
-
-    let token = issue_jwt(&state, user_id, &user.username)?;
-    Ok(Json(AuthResponse {
-        token,
-        user_id,
-        must_change_password: user.must_change_password,
-    }))
+    login_response(&state, &user)
 }
 
 // ── API tokens ────────────────────────────────────────────────────────────────
@@ -156,21 +149,16 @@ pub async fn browser_login_submit(
     State(state): State<AppState>,
     Form(form): Form<BrowserLoginForm>,
 ) -> Html<String> {
-    let user_id = match state
+    let user = match state
         .auth
         .authenticate(json!({ "login": form.login, "password": form.password }))
         .await
     {
-        Ok(id) => id,
+        Ok(user) => user,
         Err(_) => return Html(login_form_html(&form.session, Some("Invalid credentials."))),
     };
 
-    let username = match state.storage.get_user_by_id(user_id).await {
-        Ok(Some(user)) => user.username,
-        _ => return Html(login_form_html(&form.session, Some("Internal error."))),
-    };
-
-    let token = match jwt::encode(&state.jwt, user_id, &username) {
+    let token = match issue_jwt(&state, user.id, &user.username, user.session_version) {
         Ok(t) => t,
         Err(_) => return Html(login_form_html(&form.session, Some("Internal error."))),
     };
@@ -179,7 +167,7 @@ pub async fn browser_login_submit(
     let expires_at = OffsetDateTime::now_utc() + Duration::seconds(120);
     let _ = state
         .storage
-        .complete_auth_session(&form.session, &token, user_id, &username, expires_at)
+        .complete_auth_session(&form.session, &token, user.id, &user.username, expires_at)
         .await;
 
     Html(login_success_html())
@@ -187,8 +175,21 @@ pub async fn browser_login_submit(
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn issue_jwt(state: &AppState, user_id: Uuid, username: &str) -> Result<String> {
-    jwt::encode(&state.jwt, user_id, username)
+fn login_response(state: &AppState, user: &User) -> Result<Json<AuthResponse>> {
+    Ok(Json(AuthResponse {
+        token: issue_jwt(state, user.id, &user.username, user.session_version)?,
+        user_id: user.id,
+        must_change_password: user.must_change_password,
+    }))
+}
+
+fn issue_jwt(
+    state: &AppState,
+    user_id: Uuid,
+    username: &str,
+    session_version: i64,
+) -> Result<String> {
+    jwt::encode(&state.jwt, user_id, username, session_version)
         .map_err(|e| ApiError::Internal(anyhow::anyhow!(e.to_string())))
 }
 

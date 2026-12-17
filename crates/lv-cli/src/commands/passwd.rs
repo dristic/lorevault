@@ -1,7 +1,6 @@
-use lv_api_types::auth::ChangePasswordRequest;
-use serde_json::json;
+use lv_api_types::auth::{AuthResponse, ChangePasswordRequest};
 
-use crate::client::ApiClient;
+use crate::{client::ApiClient, config::CliConfig};
 
 pub async fn run(client: &ApiClient) -> anyhow::Result<()> {
     let current_password = rpassword::prompt_password("Current Password: ")?;
@@ -12,17 +11,22 @@ pub async fn run(client: &ApiClient) -> anyhow::Result<()> {
         return Err(anyhow::anyhow!("New and confirm passwords did not match."));
     }
 
-    client
-        .post_no_content(
+    let resp: AuthResponse = client
+        .post(
             "/api/v1/auth/password",
-            &json!(ChangePasswordRequest {
+            &ChangePasswordRequest {
                 current_password,
                 new_password,
-            }),
+            },
         )
         .await?;
 
-    println!("Password changed successfully.");
+    // The old token stopped working along with everyone else's.
+    let mut cfg = CliConfig::load()?;
+    cfg.token = Some(resp.token);
+    cfg.save()?;
+
+    println!("Password changed. Every other device has been signed out.");
 
     Ok(())
 }

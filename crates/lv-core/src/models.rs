@@ -11,6 +11,8 @@ pub struct User {
     pub email: String,
     pub is_admin: bool,
     pub must_change_password: bool,
+    /// Login tokens issued under any other version are no longer valid.
+    pub session_version: i64,
     pub created_at: OffsetDateTime,
 }
 
