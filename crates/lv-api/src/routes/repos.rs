@@ -20,26 +20,13 @@ pub async fn get_repo(
     user: Option<AuthenticatedUser>,
     Path((owner, repo)): Path<(String, String)>,
 ) -> Result<Json<RepoResponse>> {
-    let repo = state
-        .storage
-        .get_repository_by_owner_and_name(&owner, &repo)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let repo = resolve_repo(&state, &owner, &repo).await?;
 
-    if repo.visibility == Visibility::Private {
-        let can_read = match &user {
-            Some(u) if u.is_admin => true,
-            Some(u) => state
-                .storage
-                .get_repo_permission(repo.id, u.user_id)
-                .await?
-                .is_some(),
-            None => false,
-        };
+    // Instance admins manage every repo, so they can see that it exists.
+    let is_admin = user.as_ref().is_some_and(|u| u.is_admin);
+    if !is_admin && !can_read(&state, user.as_ref(), &repo).await? {
         // 404 rather than 403 so a private repo's existence isn't leaked to non-viewers.
-        if !can_read {
-            return Err(ApiError::NotFound);
-        }
+        return Err(ApiError::NotFound);
     }
 
     Ok(Json(RepoResponse {
@@ -49,6 +36,46 @@ pub async fn get_repo(
         visibility: visibility_to_wire(repo.visibility),
         default_branch: repo.default_branch,
     }))
+}
+
+/// Looks up `owner/repo` for a caller who wants to see what's inside it.
+///
+/// Being an instance admin isn't enough: admins who need a repo's contents have
+/// to give themselves a role on it, which its other members can see.
+pub(crate) async fn resolve_repo_for_contents(
+    state: &AppState,
+    user: Option<&AuthenticatedUser>,
+    owner: &str,
+    repo: &str,
+) -> Result<Repository> {
+    let repo = resolve_repo(state, owner, repo).await?;
+    if can_read(state, user, &repo).await? {
+        return Ok(repo);
+    }
+    // Admins can look the repo up anyway, so tell them what's actually wrong.
+    if user.is_some_and(|u| u.is_admin) {
+        return Err(ApiError::Forbidden);
+    }
+    Err(ApiError::NotFound)
+}
+
+/// Whether the repo is public or the caller has a role on it.
+async fn can_read(
+    state: &AppState,
+    user: Option<&AuthenticatedUser>,
+    repo: &Repository,
+) -> Result<bool> {
+    if repo.visibility == Visibility::Public {
+        return Ok(true);
+    }
+    let Some(user) = user else {
+        return Ok(false);
+    };
+    let role = state
+        .storage
+        .get_repo_permission(repo.id, user.user_id)
+        .await?;
+    Ok(role.is_some())
 }
 
 /// Grants `username` `role` on `owner/repo`, or changes their existing role.

@@ -7,6 +7,8 @@ pub struct Settings {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
     pub auth: AuthConfig,
+    /// Without this, LoreVault runs but can't browse repository contents.
+    pub lore_server: Option<LoreServerConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -48,6 +50,21 @@ pub struct AuthConfig {
     pub jwt_ttl_secs: i64,
     #[serde(default)]
     pub jwt_extra_audience: Vec<String>,
+}
+
+/// The lore-server whose repositories this instance manages.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LoreServerConfig {
+    /// gRPC endpoint, e.g. `https://vcs.example.com:41337`.
+    pub grpc_url: String,
+    /// HTTP endpoint, e.g. `https://vcs.example.com:41339`. Needs
+    /// `server.http.presigned_url_hmac_key` set in lore-server's config.
+    pub http_url: String,
+    /// The HTTP endpoint as users reach it, if that isn't `http_url`. They
+    /// download files from it directly.
+    pub public_http_url: Option<String>,
+    /// Path to a PEM certificate to trust, if lore-server's isn't publicly signed.
+    pub ca_cert: Option<String>,
 }
 
 impl Settings {

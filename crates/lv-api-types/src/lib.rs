@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod auth;
+pub mod browse;
 pub mod pagination;
 pub mod repos;
 pub mod users;

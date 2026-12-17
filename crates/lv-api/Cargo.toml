@@ -26,6 +26,7 @@ lv-auth = { path = "../lv-auth" }
 lv-storage = { path = "../lv-storage" }
 lv-storage-sqlite = { path = "../lv-storage-sqlite" }
 lv-gateway = { path = "../lv-gateway" }
+lv-lore-client = { path = "../lv-lore-client" }
 tokio        = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
@@ -42,3 +43,8 @@ config = { workspace = true }
 sqlx = { workspace = true }
 anyhow = { workspace = true }
 url = "2.5.8"
+
+[dev-dependencies]
+hex = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }
+tonic = { workspace = true }

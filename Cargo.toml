@@ -6,6 +6,7 @@ members = [
     "crates/lv-storage",
     "crates/lv-storage-sqlite",
     "crates/lv-gateway",
+    "crates/lv-lore-client",
     "crates/lv-api",
     "crates/lv-cli",
 ]

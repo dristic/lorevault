@@ -6,3 +6,5 @@ data
 *.db-journal
 *.db-wal
 *.db-shm
+config/local.toml
+config/jwt_private.pem

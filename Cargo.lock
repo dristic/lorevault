@@ -1289,11 +1289,13 @@ dependencies = [
  "anyhow",
  "axum",
  "config",
+ "hex",
  "hyper",
  "lv-api-types",
  "lv-auth",
  "lv-core",
  "lv-gateway",
+ "lv-lore-client",
  "lv-storage",
  "lv-storage-sqlite",
  "serde",
@@ -1302,6 +1304,8 @@ dependencies = [
  "thiserror 2.0.18",
  "time",
  "tokio",
+ "tokio-stream",
+ "tonic",
  "tower",
  "tower-http",
  "tracing",
@@ -1403,6 +1407,22 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "lv-lore-client"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "prost",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
  "uuid",
 ]
 
@@ -3006,6 +3026,7 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]

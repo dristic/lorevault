@@ -1,0 +1,13 @@
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tonic_prost_build::configure()
+        .protoc_arg("--experimental_allow_proto3_optional")
+        .compile_protos(
+            &[
+                "lore/revision/v1/revision.proto",
+                "lore/thin_client/v1/thin_client.proto",
+            ],
+            &["../../proto"],
+        )?;
+
+    Ok(())
+}

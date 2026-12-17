@@ -3,6 +3,7 @@ use serde_json::json;
 use thiserror::Error;
 
 use lv_auth::error::AuthError;
+use lv_lore_client::LoreError;
 use lv_storage::StorageError;
 
 #[derive(Debug, Error)]
@@ -21,6 +22,12 @@ pub enum ApiError {
 
     #[error("bad request: {0}")]
     BadRequest(String),
+
+    #[error("the Lore server is unavailable")]
+    LoreServer(String),
+
+    #[error("browsing is not set up on this server")]
+    BrowsingDisabled,
 
     #[error("internal server error")]
     Internal(#[from] anyhow::Error),
@@ -51,6 +58,11 @@ impl IntoResponse for ApiError {
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             ApiError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+            ApiError::LoreServer(e) => {
+                tracing::error!("{e}");
+                (StatusCode::BAD_GATEWAY, "lore_server")
+            }
+            ApiError::BrowsingDisabled => (StatusCode::NOT_IMPLEMENTED, "browsing_disabled"),
             ApiError::Internal(e) => {
                 tracing::error!("internal server error: {e:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal")
@@ -65,6 +77,16 @@ impl IntoResponse for ApiError {
 }
 
 pub type Result<T> = std::result::Result<T, ApiError>;
+
+impl From<LoreError> for ApiError {
+    fn from(e: LoreError) -> Self {
+        match e {
+            LoreError::NotFound => ApiError::NotFound,
+            LoreError::InvalidRequest(msg) => ApiError::BadRequest(msg),
+            LoreError::Server(_) => ApiError::LoreServer(e.to_string()),
+        }
+    }
+}
 
 impl From<StorageError> for ApiError {
     fn from(e: StorageError) -> Self {

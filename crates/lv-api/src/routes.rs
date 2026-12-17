@@ -8,6 +8,7 @@ use crate::state::AppState;
 
 pub mod admin;
 pub mod auth;
+pub mod browse;
 pub mod health;
 pub mod repos;
 pub mod users;
@@ -36,6 +37,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/users/me/tokens", get(users::list_my_tokens))
         // Repos
         .route("/api/v1/repos/{owner}/{repo}", get(repos::get_repo))
+        .route(
+            "/api/v1/repos/{owner}/{repo}/branches",
+            get(browse::list_branches),
+        )
+        .route("/api/v1/repos/{owner}/{repo}/tree", get(browse::get_tree))
+        .route(
+            "/api/v1/repos/{owner}/{repo}/download",
+            get(browse::get_download),
+        )
         .route(
             "/api/v1/repos/{owner}/{repo}/users/{username}",
             post(repos::add_repo_user).delete(repos::remove_repo_user),

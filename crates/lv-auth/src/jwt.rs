@@ -37,6 +37,10 @@ pub struct Claims {
     /// Always emitted (even as empty string) so decode::<AuthorizationToken> succeeds
     /// and the resources field is read rather than falling back to JWTUserInfo.
     pub idp: String,
+    /// Lets the bearer have lore-server issue download URLs, and attribute
+    /// pushes to other people. Only for tokens LoreVault keeps to itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub is_service_account: bool,
 }
 
 pub struct JwtConfig {
@@ -102,6 +106,7 @@ pub fn encode(config: &JwtConfig, user_id: Uuid, username: &str) -> Result<Strin
         exp: now + config.ttl_seconds,
         resources: vec![],
         idp: String::new(),
+        is_service_account: false,
     };
 
     let mut header = Header::new(Algorithm::RS256);
@@ -143,6 +148,39 @@ pub fn encode_scoped(
         exp: now + config.ttl_seconds,
         resources,
         idp: String::new(),
+        is_service_account: false,
+    };
+
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some("1".to_string());
+    jsonwebtoken::encode(&header, &claims, &config.encoding_key)
+        .map_err(|e| AuthError::Internal(e.to_string()))
+}
+
+/// Encode a token for LoreVault's own calls to lore-server about one repo, on
+/// behalf of `user_id`. Never hand it to a client: see `is_service_account`.
+pub fn encode_service(
+    config: &JwtConfig,
+    user_id: Uuid,
+    repo_id: Uuid,
+    ttl_seconds: i64,
+) -> Result<String> {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let claims = Claims {
+        iss: config.issuer.clone(),
+        aud: config.audience.clone(),
+        sub: user_id,
+        name: "lorevault".to_string(),
+        preferred_username: "lorevault".to_string(),
+        env: config.issuer.clone(),
+        iat: now,
+        exp: now + ttl_seconds,
+        resources: vec![LoreResourcePermission {
+            resource_id: format!("urc-{}", repo_id.as_simple()),
+            permission: vec!["read".to_string()],
+        }],
+        idp: String::new(),
+        is_service_account: true,
     };
 
     let mut header = Header::new(Algorithm::RS256);
@@ -238,6 +276,19 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
             format!("urc-{}", repo_id.as_simple())
         );
         assert_eq!(claims.resources[0].permission, vec!["read"]);
+    }
+
+    #[test]
+    fn only_service_tokens_carry_the_service_claim() {
+        let config = test_config(3600);
+        let (user, repo) = (Uuid::new_v4(), Uuid::new_v4());
+        let service = encode_service(&config, user, repo, 60).unwrap();
+        assert!(decode(&config, &service).unwrap().is_service_account);
+
+        let scoped = encode_scoped(&config, user, "bob", vec![(repo, vec![])]).unwrap();
+        for token in [encode(&config, user, "bob").unwrap(), scoped] {
+            assert!(!decode(&config, &token).unwrap().is_service_account);
+        }
     }
 
     #[test]
