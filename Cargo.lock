@@ -1395,7 +1395,6 @@ dependencies = [
  "lv-storage",
  "lv-storage-sqlite",
  "prost",
- "prost-types",
  "rand 0.8.6",
  "serde",
  "serde_json",
