@@ -310,6 +310,7 @@ async fn fixture_with(public_http_url: Option<&str>) -> Fixture {
             vec!["lorevault.test".into()],
             TEST_PRIVATE_KEY_PEM.as_bytes(),
             3600,
+            3600,
         )
         .unwrap(),
     );
@@ -333,6 +334,7 @@ async fn fixture_with(public_http_url: Option<&str>) -> Fixture {
             jwt_issuer: String::new(),
             jwt_private_key_pem: String::new(),
             jwt_ttl_secs: 3600,
+            jwt_repo_ttl_secs: 3600,
             jwt_extra_audience: vec![],
         },
         lore_server: Some(LoreServerConfig {

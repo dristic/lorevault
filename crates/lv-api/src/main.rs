@@ -46,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
         audience,
         &private_pem,
         cfg.auth.jwt_ttl_secs,
+        cfg.auth.jwt_repo_ttl_secs,
     )?);
 
     let app_state = AppState::new(cfg.clone(), storage.clone(), auth, jwt.clone())?;

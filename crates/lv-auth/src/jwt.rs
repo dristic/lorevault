@@ -49,8 +49,11 @@ pub struct JwtConfig {
     pub audience: Vec<String>,
     pub encoding_key: EncodingKey,
     pub decoding_key: DecodingKey,
-    /// TTL in seconds
+    /// Lifetime of a login, in seconds.
     pub ttl_seconds: i64,
+    /// Lifetime of a token for specific repos, in seconds. lore-server honors
+    /// its grants until it expires, even if the user loses access meanwhile.
+    pub repo_ttl_seconds: i64,
     /// Precomputed JWKS
     pub jwks: serde_json::Value,
 }
@@ -61,6 +64,7 @@ impl JwtConfig {
         audience: Vec<String>,
         private_pem: &[u8],
         ttl_seconds: i64,
+        repo_ttl_seconds: i64,
     ) -> Result<Self> {
         let pem_str =
             std::str::from_utf8(private_pem).map_err(|e| AuthError::Internal(e.to_string()))?;
@@ -88,6 +92,7 @@ impl JwtConfig {
             encoding_key,
             decoding_key,
             ttl_seconds,
+            repo_ttl_seconds,
             jwks,
         })
     }
@@ -145,7 +150,7 @@ pub fn encode_scoped(
         preferred_username: username.to_string(),
         env: config.issuer.clone(),
         iat: now,
-        exp: now + config.ttl_seconds,
+        exp: now + config.repo_ttl_seconds,
         resources,
         idp: String::new(),
         is_service_account: false,
@@ -245,6 +250,7 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
             vec!["lorevault.test".into()],
             TEST_PRIVATE_KEY_PEM.as_bytes(),
             ttl_seconds,
+            ttl_seconds / 2,
         )
         .unwrap()
     }
@@ -260,6 +266,7 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
         assert_eq!(claims.preferred_username, "alice");
         assert_eq!(claims.iss, "https://lorevault.test");
         assert!(claims.resources.is_empty());
+        assert_eq!(claims.exp - claims.iat, config.ttl_seconds);
     }
 
     #[test]
@@ -276,6 +283,7 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
             format!("urc-{}", repo_id.as_simple())
         );
         assert_eq!(claims.resources[0].permission, vec!["read"]);
+        assert_eq!(claims.exp - claims.iat, config.repo_ttl_seconds);
     }
 
     #[test]

@@ -47,6 +47,7 @@ pub(crate) fn test_jwt_config(ttl_seconds: i64) -> JwtConfig {
         vec!["lorevault.test".into()],
         TEST_PRIVATE_KEY_PEM.as_bytes(),
         ttl_seconds,
+        ttl_seconds,
     )
     .unwrap()
 }

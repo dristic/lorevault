@@ -47,7 +47,12 @@ pub struct DatabaseConfig {
 pub struct AuthConfig {
     pub jwt_issuer: String,
     pub jwt_private_key_pem: String,
+    /// How long a login lasts.
     pub jwt_ttl_secs: i64,
+    /// How long a Lore client can use a repo before LoreVault checks its access
+    /// again. Clients renew this themselves while the login is valid.
+    #[serde(default = "default_repo_ttl_secs")]
+    pub jwt_repo_ttl_secs: i64,
     #[serde(default)]
     pub jwt_extra_audience: Vec<String>,
 }
@@ -65,6 +70,10 @@ pub struct LoreServerConfig {
     pub public_http_url: Option<String>,
     /// Path to a PEM certificate to trust, if lore-server's isn't publicly signed.
     pub ca_cert: Option<String>,
+}
+
+fn default_repo_ttl_secs() -> i64 {
+    86400
 }
 
 impl Settings {
