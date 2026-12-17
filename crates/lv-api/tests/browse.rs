@@ -362,7 +362,12 @@ async fn fixture_with(public_http_url: Option<&str>) -> Fixture {
 
 impl Fixture {
     async fn get(&self, user: Option<Uuid>, path: &str) -> (StatusCode, Value) {
-        let mut request = HttpRequest::get(format!("/api/v1/repos/alice/game{path}"));
+        self.get_api(user, &format!("/repos/alice/game{path}"))
+            .await
+    }
+
+    async fn get_api(&self, user: Option<Uuid>, path: &str) -> (StatusCode, Value) {
+        let mut request = HttpRequest::get(format!("/api/v1{path}"));
         if let Some(user) = user {
             let token = jwt::encode(&self.jwt, user, "someone").unwrap();
             request = request.header("authorization", format!("Bearer {token}"));
@@ -486,6 +491,44 @@ async fn private_repos_look_missing_to_everyone_else() {
         }
     }
     assert!(f.claims_seen().is_empty(), "lore-server must not be asked");
+}
+
+#[tokio::test]
+async fn shared_repos_are_listed_and_so_are_their_users() {
+    let f = fixture().await;
+
+    let (status, body) = f.get_api(Some(f.mallory), "/users/me/repos").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"], json!([]));
+    let (status, _) = f.get(None, "/users").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = f.get(Some(f.mallory), "/users").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = f.get(Some(f.root), "/users").await;
+    assert_eq!(status, StatusCode::OK);
+
+    f.storage
+        .set_repo_permission(f.repo_id, f.mallory, RepoRole::Write)
+        .await
+        .unwrap();
+
+    for (user, role) in [(f.alice, "admin"), (f.mallory, "write")] {
+        let (_, body) = f.get_api(Some(user), "/users/me/repos").await;
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+        assert_eq!(body["items"][0]["owner"], "alice");
+        assert_eq!(body["items"][0]["name"], "game");
+        assert_eq!(body["items"][0]["role"], role);
+
+        let (status, body) = f.get(Some(user), "/users").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["items"],
+            json!([
+                {"id": f.alice, "username": "alice", "role": "admin"},
+                {"id": f.mallory, "username": "mallory", "role": "write"},
+            ])
+        );
+    }
 }
 
 #[tokio::test]

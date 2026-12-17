@@ -216,7 +216,7 @@ mod tests {
         // Nothing was registered for alice by the rejected calls.
         let page = state
             .storage
-            .list_repositories_by_owner(user_id, 50, None)
+            .list_repositories_for_user(user_id, 50, None)
             .await
             .unwrap();
         assert!(page.items.is_empty());

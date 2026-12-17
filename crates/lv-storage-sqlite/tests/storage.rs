@@ -339,28 +339,63 @@ async fn deleting_repository_cascades_permissions() {
 }
 
 #[tokio::test]
-async fn list_repositories_by_owner_and_for_admin() {
+async fn list_repositories_for_user_and_for_admin() {
     let storage = test_storage().await;
     let alice_id = insert_user(&storage, "alice", "alice@example.com").await;
     let bob_id = insert_user(&storage, "bob", "bob@example.com").await;
 
-    for (owner, name) in [(alice_id, "vault-a"), (bob_id, "vault-b")] {
+    // Both have a "vault-a", so paging has to look at the owner too.
+    for (owner, name, shared_with) in [
+        (bob_id, "vault-a", None),
+        (bob_id, "vault-b", Some(alice_id)),
+        (bob_id, "secret", None),
+        (alice_id, "vault-a", Some(bob_id)),
+    ] {
+        let id = Uuid::new_v4();
         let mut tx = storage.begin().await.unwrap();
-        tx.insert_repository(Uuid::new_v4(), owner, name, Visibility::Public)
+        tx.insert_repository(id, owner, name, Visibility::Public)
             .await
             .unwrap();
+        tx.insert_repo_permission(id, owner, RepoRole::Admin)
+            .await
+            .unwrap();
+        if let Some(user) = shared_with {
+            tx.insert_repo_permission(id, user, RepoRole::Write)
+                .await
+                .unwrap();
+        }
         tx.commit().await.unwrap();
     }
 
-    let alice_repos = storage
-        .list_repositories_by_owner(alice_id, 50, None)
-        .await
-        .unwrap();
-    assert_eq!(alice_repos.items.len(), 1);
-    assert_eq!(alice_repos.items[0].name, "vault-a");
+    let mut seen = vec![];
+    for user in [alice_id, bob_id] {
+        let mut cursor = None;
+        loop {
+            let page = storage
+                .list_repositories_for_user(user, 1, cursor.as_deref())
+                .await
+                .unwrap();
+            for r in page.items {
+                seen.push((format!("{}/{}", r.owner_username, r.repo.name), r.role));
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+    }
+    let expected = [
+        ("alice/vault-a", RepoRole::Admin),
+        ("bob/vault-b", RepoRole::Write),
+        ("alice/vault-a", RepoRole::Write),
+        ("bob/secret", RepoRole::Admin),
+        ("bob/vault-a", RepoRole::Admin),
+        ("bob/vault-b", RepoRole::Admin),
+    ];
+    assert_eq!(seen, expected.map(|(name, role)| (name.to_string(), role)));
 
     let all_repos = storage.list_repositories(50, None).await.unwrap();
-    assert_eq!(all_repos.items.len(), 2);
+    assert_eq!(all_repos.items.len(), 4);
     assert!(all_repos
         .items
         .iter()
@@ -369,6 +404,41 @@ async fn list_repositories_by_owner_and_for_admin() {
         .items
         .iter()
         .any(|(r, owner)| r.name == "vault-b" && owner == "bob"));
+}
+
+#[tokio::test]
+async fn list_repo_members_paginates_by_username() {
+    let storage = test_storage().await;
+    let bob = insert_user(&storage, "bob", "bob@example.com").await;
+    let alice = insert_user(&storage, "alice", "alice@example.com").await;
+    insert_user(&storage, "carol", "carol@example.com").await;
+
+    let repo_id = Uuid::new_v4();
+    let mut tx = storage.begin().await.unwrap();
+    tx.insert_repository(repo_id, bob, "vault", Visibility::Private)
+        .await
+        .unwrap();
+    tx.insert_repo_permission(repo_id, bob, RepoRole::Admin)
+        .await
+        .unwrap();
+    tx.insert_repo_permission(repo_id, alice, RepoRole::Read)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let first = storage.list_repo_members(repo_id, 1, None).await.unwrap();
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].user_id, alice);
+    assert_eq!(first.items[0].role, RepoRole::Read);
+
+    let second = storage
+        .list_repo_members(repo_id, 1, first.next_cursor.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].username, "bob");
+    assert_eq!(second.items[0].role, RepoRole::Admin);
+    assert_eq!(second.next_cursor, None);
 }
 
 #[tokio::test]

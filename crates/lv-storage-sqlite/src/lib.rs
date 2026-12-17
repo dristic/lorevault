@@ -7,7 +7,10 @@ use time::OffsetDateTime;
 use uuid::fmt::Hyphenated;
 use uuid::Uuid;
 
-use lv_core::models::{ApiTokenSummary, AuthSession, RepoRole, Repository, User, Visibility};
+use lv_core::models::{
+    ApiTokenSummary, AuthSession, RepoMember, RepoRole, Repository, User, UserRepository,
+    Visibility,
+};
 use lv_core::pagination::{decode_cursor, encode_cursor, Page};
 use lv_storage::{Result, Storage, StorageError, StorageTx};
 
@@ -395,13 +398,54 @@ impl Storage for SqliteStorage {
         ))
     }
 
-    async fn list_repositories_by_owner(
+    async fn list_repo_members(
         &self,
-        owner_id: Uuid,
+        repo_id: Uuid,
         limit: u32,
         cursor: Option<&str>,
-    ) -> Result<Page<Repository>> {
+    ) -> Result<Page<RepoMember>> {
         let after: Option<String> = cursor.map(decode_cursor).transpose().map_err(cursor_err)?;
+        let fetch = i64::from(limit) + 1;
+
+        let rows: Vec<(Hyphenated, String, RepoRole)> = sqlx::query_as(
+            "SELECT u.id, u.username, p.role \
+             FROM repo_permissions p JOIN users u ON u.id = p.user_id \
+             WHERE p.repo_id = ?1 AND (?2 IS NULL OR u.username > ?2) \
+             ORDER BY u.username LIMIT ?3",
+        )
+        .bind(repo_id.hyphenated())
+        .bind(after)
+        .bind(fetch)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let mut items: Vec<RepoMember> = rows
+            .into_iter()
+            .map(|(user_id, username, role)| RepoMember {
+                user_id: user_id.into_uuid(),
+                username,
+                role,
+            })
+            .collect();
+        let next_cursor = if items.len() > limit as usize {
+            items.truncate(limit as usize);
+            items.last().map(|m| encode_cursor(&m.username))
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn list_repositories_for_user(
+        &self,
+        user_id: Uuid,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<Page<UserRepository>> {
+        let after: Option<(String, String)> =
+            cursor.map(decode_cursor).transpose().map_err(cursor_err)?;
+        let (after_username, after_name) = after.unzip();
         let fetch = i64::from(limit) + 1;
 
         let rows: Vec<(
@@ -412,23 +456,40 @@ impl Storage for SqliteStorage {
             Visibility,
             String,
             OffsetDateTime,
+            String,
+            RepoRole,
         )> = sqlx::query_as(
-            "SELECT id, owner_id, name, description, visibility, default_branch, created_at \
-             FROM repositories WHERE owner_id = ?1 AND (?2 IS NULL OR name > ?2) \
-             ORDER BY name LIMIT ?3",
+            r#"SELECT r.id, r.owner_id, r.name, r.description, r.visibility, r.default_branch, r.created_at, u.username, p.role
+               FROM repo_permissions p
+               JOIN repositories r ON r.id = p.repo_id
+               JOIN users u ON u.id = r.owner_id
+               WHERE p.user_id = ?1
+                 AND (?2 IS NULL OR u.username > ?2 OR (u.username = ?2 AND r.name > ?3))
+               ORDER BY u.username, r.name LIMIT ?4"#,
         )
-        .bind(owner_id.hyphenated())
-        .bind(after)
+        .bind(user_id.hyphenated())
+        .bind(after_username)
+        .bind(after_name)
         .bind(fetch)
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
 
-        let mut repos: Vec<Repository> = rows
+        let mut items: Vec<UserRepository> = rows
             .into_iter()
             .map(
-                |(id, owner_id, name, description, visibility, default_branch, created_at)| {
-                    row_to_repository(
+                |(
+                    id,
+                    owner_id,
+                    name,
+                    description,
+                    visibility,
+                    default_branch,
+                    created_at,
+                    owner_username,
+                    role,
+                )| UserRepository {
+                    repo: row_to_repository(
                         id,
                         owner_id,
                         name,
@@ -436,22 +497,22 @@ impl Storage for SqliteStorage {
                         visibility,
                         default_branch,
                         created_at,
-                    )
+                    ),
+                    owner_username,
+                    role,
                 },
             )
             .collect();
 
-        let next_cursor = if repos.len() > limit as usize {
-            repos.truncate(limit as usize);
-            repos.last().map(|r| encode_cursor(&r.name))
+        let next_cursor = if items.len() > limit as usize {
+            items.truncate(limit as usize);
+            items
+                .last()
+                .map(|r| encode_cursor(&(&r.owner_username, &r.repo.name)))
         } else {
             None
         };
-
-        Ok(Page {
-            items: repos,
-            next_cursor,
-        })
+        Ok(Page { items, next_cursor })
     }
 
     async fn list_repositories(

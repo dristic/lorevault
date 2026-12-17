@@ -9,6 +9,14 @@ pub fn visibility_to_wire(v: lv_core::models::Visibility) -> lv_api_types::repos
     }
 }
 
+pub fn repo_role_to_wire(r: lv_core::models::RepoRole) -> lv_api_types::repos::RepoRole {
+    match r {
+        lv_core::models::RepoRole::Read => lv_api_types::repos::RepoRole::Read,
+        lv_core::models::RepoRole::Write => lv_api_types::repos::RepoRole::Write,
+        lv_core::models::RepoRole::Admin => lv_api_types::repos::RepoRole::Admin,
+    }
+}
+
 pub fn repo_role_from_wire(r: lv_api_types::repos::RepoRole) -> lv_core::models::RepoRole {
     match r {
         lv_api_types::repos::RepoRole::Read => lv_core::models::RepoRole::Read,

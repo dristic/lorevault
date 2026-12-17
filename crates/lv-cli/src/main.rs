@@ -68,8 +68,15 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ReposCommand {
-    /// List repositories you own.
+    /// List repositories you own or that are shared with you.
     List {
+        #[command(flatten)]
+        page: PageArgs,
+    },
+    /// List everyone with access to a repository.
+    ListUsers {
+        /// Repository in `owner/name` form.
+        repo: String,
         #[command(flatten)]
         page: PageArgs,
     },
@@ -223,6 +230,9 @@ async fn main() -> anyhow::Result<()> {
                     username,
                     role,
                 } => commands::repos::add_user(&client, repo, username, role.into()).await,
+                ReposCommand::ListUsers { repo, page } => {
+                    commands::repos::list_users(&client, repo, page.limit, page.cursor).await
+                }
                 ReposCommand::RemoveUser { repo, username } => {
                     commands::repos::remove_user(&client, repo, username).await
                 }

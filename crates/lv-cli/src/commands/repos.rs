@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use lv_api_types::repos::{RepoRole, SetRepoUserRequest};
+use lv_api_types::repos::{RepoRole, RepoUser, SetRepoUserRequest};
 use lv_api_types::users::RepoSummary;
 use tabwriter::TabWriter;
 
@@ -16,7 +16,7 @@ pub async fn list(
         pagination::collect::<RepoSummary>(client, "/api/v1/users/me/repos", limit, cursor).await?;
 
     let mut tw = TabWriter::new(std::io::stdout());
-    writeln!(tw, "ID\tNAME\tDESCRIPTION\tVISIBILITY\tDEFAULT")?;
+    writeln!(tw, "ID\tNAME\tROLE\tDESCRIPTION\tVISIBILITY\tDEFAULT")?;
 
     for repo in repos {
         let description = repo
@@ -25,11 +25,38 @@ pub async fn list(
             .replace(['\t', '\n', '\r'], " ");
         writeln!(
             tw,
-            "{}\t{}\t{:.20}\t{}\t{}",
-            repo.id, repo.name, description, repo.visibility, repo.default_branch
+            "{}\t{}/{}\t{}\t{:.20}\t{}\t{}",
+            repo.id,
+            repo.owner,
+            repo.name,
+            repo.role,
+            description,
+            repo.visibility,
+            repo.default_branch
         )?;
     }
 
+    tw.flush()?;
+
+    Ok(())
+}
+
+/// Lists everyone with a role on `repo` (`owner/name` form).
+pub async fn list_users(
+    client: &ApiClient,
+    repo: String,
+    limit: Option<u32>,
+    cursor: Option<String>,
+) -> anyhow::Result<()> {
+    let (owner, name) = split_repo(&repo)?;
+    let path = format!("/api/v1/repos/{owner}/{name}/users");
+    let users = pagination::collect::<RepoUser>(client, &path, limit, cursor).await?;
+
+    let mut tw = TabWriter::new(std::io::stdout());
+    writeln!(tw, "USERNAME\tROLE")?;
+    for user in users {
+        writeln!(tw, "{}\t{}", user.username, user.role)?;
+    }
     tw.flush()?;
 
     Ok(())

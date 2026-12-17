@@ -53,6 +53,21 @@ pub enum RepoRole {
     Read,
 }
 
+/// A repository as seen by a user who holds a role on it.
+#[derive(Debug, Clone)]
+pub struct UserRepository {
+    pub repo: Repository,
+    pub owner_username: String,
+    pub role: RepoRole,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoMember {
+    pub user_id: Uuid,
+    pub username: String,
+    pub role: RepoRole,
+}
+
 // ── Auth sessions (Lore CLI device flow) ───────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]

@@ -4,7 +4,10 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use lv_core::models::{ApiTokenSummary, AuthSession, RepoRole, Repository, User, Visibility};
+use lv_core::models::{
+    ApiTokenSummary, AuthSession, RepoMember, RepoRole, Repository, User, UserRepository,
+    Visibility,
+};
 use lv_core::pagination::Page;
 
 pub use error::{Result, StorageError};
@@ -64,12 +67,21 @@ pub trait Storage: Send + Sync + 'static {
     async fn remove_repo_permission(&self, repo_id: Uuid, user_id: Uuid) -> Result<()>;
     /// Deletes the repository row; `repo_permissions` cascades via FK.
     async fn delete_repository(&self, id: Uuid) -> Result<()>;
-    async fn list_repositories_by_owner(
+    /// Every user with a role on `repo_id`, its owner included, by username.
+    async fn list_repo_members(
         &self,
-        owner_id: Uuid,
+        repo_id: Uuid,
         limit: u32,
         cursor: Option<&str>,
-    ) -> Result<Page<Repository>>;
+    ) -> Result<Page<RepoMember>>;
+    /// Every repository `user_id` holds a role on, owned or shared, by owner's
+    /// username and then name.
+    async fn list_repositories_for_user(
+        &self,
+        user_id: Uuid,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<Page<UserRepository>>;
     /// Every repository on the instance, paired with its owner's username. Admin-only use.
     async fn list_repositories(
         &self,

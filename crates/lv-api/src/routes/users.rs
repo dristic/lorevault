@@ -8,7 +8,7 @@ use lv_api_types::users::{RepoSummary, TokenSummary, UserResponse};
 use lv_core::pagination::clamp_limit;
 
 use crate::{
-    dto::visibility_to_wire,
+    dto::{repo_role_to_wire, visibility_to_wire},
     error::{ApiError, Result},
     extractors::{AdminUser, AuthenticatedUser},
     state::AppState,
@@ -33,6 +33,8 @@ pub async fn get_user(
     }))
 }
 
+/// Every repo the caller has a role on, whether they own it or it was shared
+/// with them.
 pub async fn list_my_repos(
     State(state): State<AppState>,
     user: AuthenticatedUser,
@@ -40,7 +42,7 @@ pub async fn list_my_repos(
 ) -> Result<Json<Page<RepoSummary>>> {
     let page = state
         .storage
-        .list_repositories_by_owner(
+        .list_repositories_for_user(
             user.user_id,
             clamp_limit(page.limit),
             page.cursor.as_deref(),
@@ -52,11 +54,13 @@ pub async fn list_my_repos(
             .items
             .into_iter()
             .map(|r| RepoSummary {
-                id: r.id,
-                name: r.name,
-                description: r.description,
-                visibility: visibility_to_wire(r.visibility),
-                default_branch: r.default_branch,
+                id: r.repo.id,
+                owner: r.owner_username,
+                name: r.repo.name,
+                description: r.repo.description,
+                visibility: visibility_to_wire(r.repo.visibility),
+                default_branch: r.repo.default_branch,
+                role: repo_role_to_wire(r.role),
             })
             .collect(),
         next_cursor: page.next_cursor,

@@ -47,6 +47,10 @@ pub fn router(state: AppState) -> Router {
             get(browse::get_download),
         )
         .route(
+            "/api/v1/repos/{owner}/{repo}/users",
+            get(repos::list_repo_users),
+        )
+        .route(
             "/api/v1/repos/{owner}/{repo}/users/{username}",
             post(repos::add_repo_user).delete(repos::remove_repo_user),
         )

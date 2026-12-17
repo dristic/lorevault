@@ -51,6 +51,15 @@ pub struct RepoResponse {
     pub default_branch: String,
 }
 
+/// A user with a role on a repo, as listed by
+/// `GET /api/v1/repos/{owner}/{repo}/users`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RepoUser {
+    pub id: Uuid,
+    pub username: String,
+    pub role: RepoRole,
+}
+
 /// Body for `POST /api/v1/repos/{owner}/{repo}/users/{username}`. The repo
 /// and target user are identified in the URL path (owner/repo/username), not
 /// here, so callers never need to know a UUID.
