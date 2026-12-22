@@ -49,8 +49,9 @@ fn extract_claims(
     })
 }
 
-/// The claims of the login token a request was made with, as long as its user
-/// hasn't been signed out since.
+/// The claims of the token a request was made with, as long as its user hasn't
+/// been signed out since. Accepts repo tokens as well as logins, because
+/// lore-server passes on whichever one its client sent.
 pub(crate) async fn authenticate(
     state: &GatewayState,
     meta: &tonic::metadata::MetadataMap,
@@ -154,6 +155,13 @@ impl UrcAuthApi for AuthApiImpl {
         request: Request<ExchangeUserTokenForMultiresourceTokenRequest>,
     ) -> Result<Response<ExchangeUserTokenForMultiresourceTokenResponse>, Status> {
         let base_claims = authenticate(&self.state, request.metadata()).await?;
+        // Otherwise whoever holds a token for one repo could trade it for all
+        // of the user's others.
+        if !base_claims.is_login() {
+            return Err(Status::permission_denied(
+                "a repository token can't be exchanged, use a login token",
+            ));
+        }
         let resource_ids = request.into_inner().resource_id;
 
         // Resource IDs arrive as "urc-{hex}" from the Lore CLI; strip the prefix before parsing.
@@ -614,9 +622,19 @@ mod tests {
             assert_eq!(api.check_user_permission(request).await.is_ok(), allowed);
         }
 
-        // Tokens traded for a current login are current too.
+        // Tokens traded for a current login are current too, but can't be
+        // traded again.
         let scoped = exchange(&fresh).await.unwrap();
-        assert!(exchange(&scoped).await.is_ok());
+        let mut request = Request::new(CheckUserPermissionRequest {
+            target_user: None,
+            resource_id: vec![format!("urc-{}", repo.as_simple())],
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {scoped}").parse().unwrap());
+        assert!(api.check_user_permission(request).await.is_ok());
+        let err = exchange(&scoped).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 
     #[tokio::test]

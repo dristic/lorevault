@@ -640,3 +640,35 @@ async fn download_links_use_the_public_address() {
         "{url}"
     );
 }
+
+#[tokio::test]
+async fn repo_tokens_are_not_logins() {
+    let f = fixture().await;
+    let grant = vec![(f.repo_id, vec!["read".to_string()])];
+    for token in [
+        jwt::encode_scoped(&f.jwt, f.alice, "alice", 0, grant).unwrap(),
+        jwt::encode_scoped(&f.jwt, f.alice, "alice", 0, vec![]).unwrap(),
+        jwt::encode_service(&f.jwt, f.alice, f.repo_id, 60).unwrap(),
+    ] {
+        assert!(!f.signed_in(&token).await);
+        let (status, _) = f
+            .post_api(&token, "/auth/tokens", json!({"name": "x"}))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let login = jwt::encode(&f.jwt, f.alice, "alice", 0).unwrap();
+    assert!(f.signed_in(&login).await);
+}
+
+#[tokio::test]
+async fn login_page_escapes_the_session() {
+    let f = fixture().await;
+    let request = HttpRequest::get("/login?session=%22%3E%3Cscript%3Ealert(1)%3C/script%3E")
+        .body(Body::empty())
+        .unwrap();
+    let response = f.app.clone().oneshot(request).await.unwrap();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(!html.contains("<script>"), "{html}");
+    assert!(html.contains("&quot;&gt;&lt;script&gt;"), "{html}");
+}

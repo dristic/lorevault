@@ -193,7 +193,9 @@ fn issue_jwt(
         .map_err(|e| ApiError::Internal(anyhow::anyhow!(e.to_string())))
 }
 
+/// `session` comes straight from the URL, so it's escaped here.
 fn login_form_html(session: &str, error: Option<&str>) -> String {
+    let session = escape_html(session);
     let error_html = match error {
         Some(msg) => format!(r#"<p style="color:red">{msg}</p>"#),
         None => String::new(),
@@ -227,6 +229,14 @@ fn login_form_html(session: &str, error: Option<&str>) -> String {
 </body>
 </html>"#
     )
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn login_success_html() -> String {

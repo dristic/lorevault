@@ -40,6 +40,30 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Build image to test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: lorevault:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Starts it like the README does, so a broken first run is never published.
+      - name: Check that a fresh container starts
+        run: |
+          docker run -d --name lorevault -p 3000:3000 -p 9001:9001 \
+            -v lorevault-data:/app/data \
+            -e LV__SERVER__PUBLIC_URL=http://localhost:9001 \
+            lorevault:test
+          if ! curl -fsS --retry 30 --retry-delay 1 --retry-all-errors \
+            http://localhost:3000/healthz; then
+            docker logs lorevault
+            exit 1
+          fi
+          docker logs lorevault 2>&1 | grep "gRPC auth service listening"
+          docker rm -f lorevault
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:

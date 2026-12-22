@@ -6,6 +6,7 @@
 /config/local.toml
 /config/certs/
 /config/jwt_private.pem
+/data/*.pem
 *.env
 .env*
 **/*.rs.bk

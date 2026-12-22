@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use config::{Config, ConfigError, Environment, File};
 use serde::Deserialize;
 
@@ -31,10 +33,29 @@ pub struct ServerConfig {
     pub public_url: String,
     /// Base HTTP URL for the web UI, used to build browser-login redirect URLs.
     pub web_url: String,
-    /// Path to the TLS certificate PEM file.
+    /// Path to the TLS certificate PEM file. See [`ServerConfig::tls_files`].
     pub tls_cert: Option<String>,
     /// Path to the TLS private key PEM file.
     pub tls_key: Option<String>,
+}
+
+/// Where `just certs` puts its certificate and key.
+const DEV_TLS_CERT: &str = "config/certs/localhost.pem";
+const DEV_TLS_KEY: &str = "config/certs/localhost-key.pem";
+
+impl ServerConfig {
+    /// The certificate and key for the gRPC service. If neither is set, uses the
+    /// ones from `just certs` when they exist. Set both to "" for plaintext.
+    pub fn tls_files(&self) -> (Option<String>, Option<String>) {
+        if self.tls_cert.is_none()
+            && self.tls_key.is_none()
+            && Path::new(DEV_TLS_CERT).exists()
+            && Path::new(DEV_TLS_KEY).exists()
+        {
+            return (Some(DEV_TLS_CERT.into()), Some(DEV_TLS_KEY.into()));
+        }
+        (self.tls_cert.clone(), self.tls_key.clone())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,6 +67,7 @@ pub struct DatabaseConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthConfig {
     pub jwt_issuer: String,
+    /// Path to the key that signs tokens. Created on first run if missing.
     pub jwt_private_key_pem: String,
     /// How long a login lasts.
     pub jwt_ttl_secs: i64,

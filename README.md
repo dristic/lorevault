@@ -12,10 +12,14 @@ The easiest way to try LoreVault is to pull the published container and run it l
 
 ```bash
 docker pull ghcr.io/dristic/lorevault:latest
-docker run -p 3000:3000 -p 9001:9001 -v lorevault-data:/app/data ghcr.io/dristic/lorevault:latest
+docker run -p 3000:3000 -p 9001:9001 -v lorevault-data:/app/data \
+  -e LV__SERVER__PUBLIC_URL=http://localhost:9001 \
+  ghcr.io/dristic/lorevault:latest
 ```
 
-The REST API will be available at `http://localhost:3000` and the gRPC gateway at `localhost:9001`. The `-v` flag persists the SQLite database in a named volume across container restarts.
+The REST API will be available at `http://localhost:3000` and the gRPC gateway at `localhost:9001`. The `-v` flag keeps the SQLite database and the key that signs logins, which is created on first run, in a named volume across container restarts.
+
+This runs the gateway without TLS, which Lore clients only accept for `localhost`. To use LoreVault from other machines, set `LV__SERVER__PUBLIC_URL` to an `https://` address, and either mount a certificate and point `LV__SERVER__TLS_CERT` and `LV__SERVER__TLS_KEY` at it, or put a proxy that handles TLS in front.
 
 A bootstrap admin user is created on first run (`admin` / `lorevault` by default — override via `config/local.toml` or `LV__ADMIN__*` env vars).
 

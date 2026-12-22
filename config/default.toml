@@ -9,15 +9,19 @@ bind       = "0.0.0.0:3000"
 grpc_bind  = "0.0.0.0:9001"
 public_url = "https://localhost:9001"
 web_url    = "http://localhost:3000"
-tls_cert   = "config/certs/localhost.pem"
-tls_key    = "config/certs/localhost-key.pem"
+# TLS for the gRPC gateway. Lore clients need it unless public_url is
+# http://localhost. If unset, the certs from `just certs` are used when present,
+# and plaintext otherwise. Set both to "" to always use plaintext, for example
+# behind a proxy that handles TLS.
+# tls_cert = "config/certs/localhost.pem"
+# tls_key  = "config/certs/localhost-key.pem"
 
 [database]
 url = "sqlite:./data/lorevault.db"
 
 [auth]
 jwt_issuer           = "http://localhost:3000"
-jwt_private_key_pem  = "config/jwt_private.pem"
+jwt_private_key_pem  = "data/jwt_private.pem"  # created on first run
 jwt_ttl_secs         = 2592000  # 30 days; how long a login lasts
 # How long a Lore client can use a repo before its access is checked again, so
 # also how long someone removed from a repo can keep using it. An upload that

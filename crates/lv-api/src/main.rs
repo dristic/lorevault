@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, sync::Arc};
 
+use anyhow::Context;
 use lv_storage::Storage;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -7,7 +8,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 use lv_auth::{jwt::JwtConfig, providers::password::PasswordProvider};
 use lv_gateway::state::GatewayState;
 
-use lv_api::{config::Settings, routes, state::AppState};
+use lv_api::{config::Settings, routes, signing_key, state::AppState};
 use url::Url;
 
 #[tokio::main]
@@ -34,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
     let auth = Arc::new(password_provider);
 
     // Load JWT config — audience is the gRPC hostname so Lore's domain check passes.
-    let private_pem = std::fs::read(&cfg.auth.jwt_private_key_pem)?;
+    let private_pem = signing_key::load_or_create(&cfg.auth.jwt_private_key_pem)?;
     let grpc_hostname = Url::parse(&cfg.server.public_url)?
         .host_str()
         .unwrap_or_default()
@@ -60,20 +61,24 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let addr: SocketAddr = cfg.server.bind.parse()?;
-    info!(%addr, "REST API listening");
-
     let grpc_addr: SocketAddr = cfg.server.grpc_bind.parse()?;
-    let tls_cert = cfg.server.tls_cert.clone();
-    let tls_key = cfg.server.tls_key.clone();
-    tokio::spawn(async move {
-        if let Err(e) = lv_gateway::server::serve(grpc_addr, gateway_state, tls_cert, tls_key).await
-        {
-            tracing::error!("gRPC auth service error: {e}");
-        }
-    });
+    let (tls_cert, tls_key) = cfg.server.tls_files();
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    let rest = async {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding {addr}"))?;
+        info!(%addr, "REST API listening");
+        axum::serve(listener, app).await?;
+        Ok(())
+    };
+    let grpc = async {
+        lv_gateway::server::serve(grpc_addr, gateway_state, tls_cert, tls_key)
+            .await
+            .context("gRPC auth service")
+    };
+    // Neither is much use without the other, so stop if either fails.
+    tokio::try_join!(rest, grpc)?;
 
     Ok(())
 }
