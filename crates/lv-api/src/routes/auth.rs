@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::Html,
     Form, Json,
@@ -74,6 +74,7 @@ pub async fn change_password(
     login_response(&state, &user)
 }
 
+/// Signs the user out everywhere and deletes their API tokens.
 pub async fn reset_password(
     State(state): State<AppState>,
     _admin: AdminUser,
@@ -111,22 +112,53 @@ pub async fn login(
 
 // ── API tokens ────────────────────────────────────────────────────────────────
 
+const MAX_TOKEN_DAYS: u32 = 3650;
+
 pub async fn create_token(
     State(state): State<AppState>,
     user: AuthenticatedUser,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Json<CreateTokenResponse>> {
+    // Otherwise a leaked token could make itself a replacement before it's
+    // revoked or expires.
+    if user.via_api_key {
+        return Err(ApiError::Forbidden);
+    }
+    let expires_at = match req.expires_in_days {
+        None => None,
+        Some(days @ 1..=MAX_TOKEN_DAYS) => {
+            Some(OffsetDateTime::now_utc() + Duration::days(days.into()))
+        }
+        Some(_) => {
+            return Err(ApiError::BadRequest(format!(
+                "expires_in_days must be between 1 and {MAX_TOKEN_DAYS}"
+            )))
+        }
+    };
+
     let (raw, hash) = api_token::generate_api_token();
 
     state
         .storage
-        .insert_api_token(Uuid::new_v4(), user.user_id, &req.name, &hash)
+        .insert_api_token(Uuid::new_v4(), user.user_id, &req.name, &hash, expires_at)
         .await?;
 
     Ok(Json(CreateTokenResponse {
         token: raw,
         name: req.name,
+        expires_at,
     }))
+}
+
+/// Deletes one of the caller's own API tokens, and signs out anything that
+/// signed in with it.
+pub async fn revoke_token(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
+    state.storage.delete_api_token(user.user_id, id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ── Browser-based login (Lore CLI device flow) ────────────────────────────────

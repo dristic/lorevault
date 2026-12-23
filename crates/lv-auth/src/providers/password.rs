@@ -131,7 +131,8 @@ impl PasswordProvider {
     }
 
     /// Sets a new password without verifying the old one, and forces the
-    /// account to change it again on next login.
+    /// account to change it again on next login. Also deletes their API tokens:
+    /// a reset is how an admin shuts out someone who got into the account.
     #[instrument(skip(self, new_password), fields(%user_id))]
     async fn reset_password_impl(&self, user_id: Uuid, new_password: &str) -> Result<()> {
         validate::password(new_password)?;
@@ -151,6 +152,7 @@ impl PasswordProvider {
             .await?;
         tx.set_admin_flags(user_id, user.is_admin, true).await?;
         tx.revoke_logins(user_id).await?;
+        tx.delete_api_tokens(user_id).await?;
         tx.commit().await?;
 
         Ok(())

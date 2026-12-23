@@ -1,5 +1,5 @@
 use axum::{
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
@@ -35,6 +35,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/users/me", get(users::get_me))
         .route("/api/v1/users/me/repos", get(users::list_my_repos))
         .route("/api/v1/users/me/tokens", get(users::list_my_tokens))
+        .route("/api/v1/users/me/tokens/{id}", delete(auth::revoke_token))
         // Repos
         .route("/api/v1/repos/{owner}/{repo}", get(repos::get_repo))
         .route(

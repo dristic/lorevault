@@ -25,6 +25,7 @@ use lv_api::config::{
 use lv_api::{routes, state::AppState};
 use lv_auth::jwt::{self, Claims, JwtConfig};
 use lv_auth::providers::password::PasswordProvider;
+use lv_auth::session;
 use lv_core::models::{RepoRole, Visibility};
 use lv_lore_client::proto::lore::model::v1::{Address, Branch};
 use lv_lore_client::proto::lore::revision::v1::branch_get_request::Query as BranchQuery;
@@ -645,9 +646,11 @@ async fn download_links_use_the_public_address() {
 async fn repo_tokens_are_not_logins() {
     let f = fixture().await;
     let grant = vec![(f.repo_id, vec!["read".to_string()])];
+    let login = jwt::encode(&f.jwt, f.alice, "alice", 0).unwrap();
+    let claims = jwt::decode(&f.jwt, &login).unwrap();
     for token in [
-        jwt::encode_scoped(&f.jwt, f.alice, "alice", 0, grant).unwrap(),
-        jwt::encode_scoped(&f.jwt, f.alice, "alice", 0, vec![]).unwrap(),
+        jwt::encode_scoped(&f.jwt, &claims, grant).unwrap(),
+        jwt::encode_scoped(&f.jwt, &claims, vec![]).unwrap(),
         jwt::encode_service(&f.jwt, f.alice, f.repo_id, 60).unwrap(),
     ] {
         assert!(!f.signed_in(&token).await);
@@ -656,7 +659,6 @@ async fn repo_tokens_are_not_logins() {
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
-    let login = jwt::encode(&f.jwt, f.alice, "alice", 0).unwrap();
     assert!(f.signed_in(&login).await);
 }
 
@@ -671,4 +673,76 @@ async fn login_page_escapes_the_session() {
     let html = String::from_utf8(body.to_vec()).unwrap();
     assert!(!html.contains("<script>"), "{html}");
     assert!(html.contains("&quot;&gt;&lt;script&gt;"), "{html}");
+}
+
+#[tokio::test]
+async fn api_tokens_can_expire_and_be_revoked() {
+    let f = fixture().await;
+    PasswordProvider::new(f.storage.clone())
+        .register_with_password("carol", "carol@example.com", "first-password")
+        .await
+        .unwrap();
+    let login = f.login("first-password").await;
+    let create = async |token: &str, body: Value| f.post_api(token, "/auth/tokens", body).await;
+    let list = async |token: &str| {
+        let request = HttpRequest::get("/api/v1/users/me/tokens")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = f.app.clone().oneshot(request).await.unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        body["items"].as_array().unwrap().clone()
+    };
+    let revoke = async |token: &str, id: &Value| {
+        let id = id.as_str().unwrap();
+        let request = HttpRequest::delete(format!("/api/v1/users/me/tokens/{id}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        f.app.clone().oneshot(request).await.unwrap().status()
+    };
+    let sign_in = async |raw: &Value| {
+        session::sign_in_with_api_key(&*f.storage, &f.jwt, raw.as_str().unwrap()).await
+    };
+
+    for days in [0, 3651] {
+        let (status, _) = create(&login, json!({"name": "x", "expires_in_days": days})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, ci) = create(&login, json!({"name": "ci", "expires_in_days": 30})).await;
+    assert_eq!(status, StatusCode::OK, "{ci}");
+    assert!(!ci["expires_at"].is_null());
+
+    let (ci_login, _) = sign_in(&ci["token"]).await.unwrap();
+    assert!(f.signed_in(&ci_login).await);
+    let tokens = list(&login).await;
+    assert_eq!(tokens.len(), 1);
+    assert!(!tokens[0]["last_used"].is_null() && !tokens[0]["expires_at"].is_null());
+
+    // A leaked token can't be used to make another.
+    let (status, _) = create(&ci_login, json!({"name": "sneaky"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let mallory = jwt::encode(&f.jwt, f.mallory, "mallory", 0).unwrap();
+    let id = &tokens[0]["id"];
+    assert_eq!(revoke(&mallory, id).await, StatusCode::NOT_FOUND);
+    assert_eq!(revoke(&login, id).await, StatusCode::NO_CONTENT);
+    assert_eq!(revoke(&login, id).await, StatusCode::NOT_FOUND);
+    assert!(sign_in(&ci["token"]).await.is_err());
+    assert!(!f.signed_in(&ci_login).await);
+    assert!(f.signed_in(&login).await);
+
+    // Changing your own password keeps API tokens; an admin's reset doesn't.
+    let (_, ci) = create(&login, json!({"name": "ci"})).await;
+    assert!(ci["expires_at"].is_null());
+    let change = json!({"current_password": "first-password", "new_password": "second-password"});
+    let (status, _) = f.post_api(&login, "/auth/password", change).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sign_in(&ci["token"]).await.is_ok());
+    let admin = jwt::encode(&f.jwt, f.root, "root", 0).unwrap();
+    let reset = json!({"username": "carol", "new_password": "third-password"});
+    let (status, _) = f.post_api(&admin, "/auth/password/reset", reset).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(sign_in(&ci["token"]).await.is_err());
 }
