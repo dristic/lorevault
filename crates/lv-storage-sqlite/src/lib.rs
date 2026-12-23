@@ -775,8 +775,11 @@ impl Storage for SqliteStorage {
     }
 
     async fn ping(&self) -> Result<()> {
-        // The pool is a local file handle — if it's open, it's healthy.
-        // No round-trip needed, unlike a networked backend (e.g. Postgres).
+        // Reads a table, since `SELECT 1` alone never touches the file.
+        sqlx::query("SELECT 1 FROM users LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
         Ok(())
     }
 

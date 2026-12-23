@@ -18,7 +18,7 @@ use crate::state::AppState;
 /// async fn my_handler(user: AuthenticatedUser, ...) -> impl IntoResponse { ... }
 /// ```
 /// Returns `401 Unauthorized` if the header is missing, malformed, or the token is expired
-/// or from before the user's last password change.
+/// from before the user's last password change, or only meant for lore-server.
 pub struct AuthenticatedUser {
     pub user_id: Uuid,
     pub is_admin: bool,
@@ -55,6 +55,14 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             };
             rejection(StatusCode::UNAUTHORIZED, msg)
         })?;
+
+        // lore-server sees these, so they mustn't give access to the account.
+        if !claims.is_login() {
+            return Err(rejection(
+                StatusCode::UNAUTHORIZED,
+                "repository tokens can't be used here",
+            ));
+        }
 
         let user = state
             .storage

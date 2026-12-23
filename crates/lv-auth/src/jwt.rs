@@ -1,6 +1,11 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use rsa::{pkcs8::DecodePrivateKey, traits::PublicKeyParts, RsaPrivateKey};
+use rand::rngs::OsRng;
+use rsa::{
+    pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding},
+    traits::PublicKeyParts,
+    RsaPrivateKey,
+};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -43,6 +48,10 @@ pub struct Claims {
     /// pushes to other people. Only for tokens LoreVault keeps to itself.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub is_service_account: bool,
+    /// Marks a token from `encode_scoped`. `resources` can't tell on its own:
+    /// it's empty when the user had no access to any repo they asked for.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub repo_scoped: bool,
     /// The user's `session_version` when this was issued. Absent from older
     /// tokens, which count as version 0.
     #[serde(default)]
@@ -54,6 +63,12 @@ impl Claims {
     /// `decode` can't tell: it only checks the signature and expiry.
     pub fn is_current_for(&self, user: &User) -> bool {
         self.sub == user.id && self.session_version == user.session_version
+    }
+
+    /// Whether this is a login, which can do anything its user can, rather than
+    /// a token that's only for using certain repos on lore-server.
+    pub fn is_login(&self) -> bool {
+        !self.repo_scoped && !self.is_service_account && self.resources.is_empty()
     }
 }
 
@@ -112,6 +127,16 @@ impl JwtConfig {
     }
 }
 
+/// Generates a signing key, as PKCS#8 PEM.
+pub fn generate_private_key_pem() -> Result<String> {
+    let key =
+        RsaPrivateKey::new(&mut OsRng, 2048).map_err(|e| AuthError::Internal(e.to_string()))?;
+    let pem = key
+        .to_pkcs8_pem(LineEnding::LF)
+        .map_err(|e| AuthError::Internal(e.to_string()))?;
+    Ok(pem.to_string())
+}
+
 /// Encode a login token, good until it expires or `session_version` moves on.
 pub fn encode(
     config: &JwtConfig,
@@ -132,6 +157,7 @@ pub fn encode(
         resources: vec![],
         idp: String::new(),
         is_service_account: false,
+        repo_scoped: false,
         session_version,
     };
 
@@ -176,6 +202,7 @@ pub fn encode_scoped(
         resources,
         idp: String::new(),
         is_service_account: false,
+        repo_scoped: true,
         session_version,
     };
 
@@ -209,6 +236,7 @@ pub fn encode_service(
         }],
         idp: String::new(),
         is_service_account: true,
+        repo_scoped: true,
         // Only lore-server sees these, and it doesn't check the version.
         session_version: 0,
     };
@@ -292,6 +320,25 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
         assert_eq!(claims.iss, "https://lorevault.test");
         assert!(claims.resources.is_empty());
         assert_eq!(claims.exp - claims.iat, config.ttl_seconds);
+    }
+
+    #[test]
+    fn only_logins_count_as_logins() {
+        let config = test_config(3600);
+        let (user, repo) = (Uuid::new_v4(), Uuid::new_v4());
+        let read = vec!["read".to_string()];
+        for (token, is_login) in [
+            (encode(&config, user, "bob", 0), true),
+            (
+                encode_scoped(&config, user, "bob", 0, vec![(repo, read)]),
+                false,
+            ),
+            (encode_scoped(&config, user, "bob", 0, vec![]), false),
+            (encode_service(&config, user, repo, 60), false),
+        ] {
+            let claims = decode(&config, &token.unwrap()).unwrap();
+            assert_eq!(claims.is_login(), is_login);
+        }
     }
 
     #[test]
