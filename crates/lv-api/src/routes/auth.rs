@@ -151,7 +151,8 @@ pub async fn create_token(
 }
 
 /// Deletes one of the caller's own API tokens, and signs out anything that
-/// signed in with it.
+/// signed in with it. lore-server may keep accepting repo tokens it already has
+/// until they expire, after `jwt_repo_ttl_secs`.
 pub async fn revoke_token(
     State(state): State<AppState>,
     user: AuthenticatedUser,

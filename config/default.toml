@@ -24,8 +24,9 @@ jwt_issuer           = "http://localhost:3000"
 jwt_private_key_pem  = "data/jwt_private.pem"  # created on first run
 jwt_ttl_secs         = 2592000  # 30 days; how long a login lasts
 # How long a Lore client can use a repo before its access is checked again, so
-# also how long someone removed from a repo can keep using it. An upload that
-# outlives this fails if its connection drops, so don't go below your longest.
+# also how long someone removed from a repo, or a revoked API token, can keep
+# using it. An upload that outlives this fails if its connection drops, so don't
+# go below your longest.
 jwt_repo_ttl_secs    = 86400  # 24 hours
 jwt_extra_audience   = ["localhost", "127.0.0.1"]
 

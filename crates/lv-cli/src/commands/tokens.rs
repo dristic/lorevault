@@ -83,7 +83,11 @@ pub async fn revoke(client: &ApiClient, id: Uuid) -> anyhow::Result<()> {
         .delete_no_content(&format!("/api/v1/users/me/tokens/{id}"))
         .await?;
 
-    println!("Revoked token {id}. Anything signed in with it has been signed out.");
+    println!("Revoked token {id}, and signed out anything that signed in with it.");
+    println!(
+        "Repositories it was already using may stay accessible until their access is next \
+         checked, which is within 24 hours unless the server sets jwt_repo_ttl_secs."
+    );
 
     Ok(())
 }

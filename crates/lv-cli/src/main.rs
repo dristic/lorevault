@@ -144,6 +144,8 @@ enum TokensCommand {
         expires_in_days: Option<u32>,
     },
     /// Revoke an API token, and sign out anything that signed in with it.
+    /// Repositories it was already using may stay accessible until the server's
+    /// jwt_repo_ttl_secs runs out.
     Revoke {
         /// The token's ID, from `tokens list`.
         id: Uuid,
