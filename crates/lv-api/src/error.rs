@@ -1,4 +1,10 @@
-use axum::{http::StatusCode, response::IntoResponse, Json};
+use std::time::Duration;
+
+use axum::{
+    http::{header, StatusCode},
+    response::IntoResponse,
+    Json,
+};
 use serde_json::json;
 use thiserror::Error;
 
@@ -17,6 +23,13 @@ pub enum ApiError {
     #[error("forbidden")]
     Forbidden,
 
+    /// Until then, only `POST /api/v1/auth/password` works.
+    #[error("your password must be changed first: run `lorevault passwd`")]
+    PasswordChangeRequired,
+
+    #[error("too many wrong passwords, try again in {} minutes", minutes(.0))]
+    TooManyAttempts(Duration),
+
     #[error("conflict: {0}")]
     Conflict(String),
 
@@ -33,12 +46,17 @@ pub enum ApiError {
     Internal(#[from] anyhow::Error),
 }
 
+fn minutes(wait: &Duration) -> u64 {
+    wait.as_secs().div_ceil(60).max(1)
+}
+
 impl From<AuthError> for ApiError {
     fn from(e: AuthError) -> Self {
         match e {
             AuthError::InvalidCredentials | AuthError::TokenExpired | AuthError::TokenInvalid => {
                 ApiError::Unauthorized
             }
+            AuthError::PasswordChangeRequired => ApiError::PasswordChangeRequired,
             AuthError::InsufficientScope => ApiError::Forbidden,
             AuthError::Validation(msg) => ApiError::BadRequest(msg),
             AuthError::Conflict(msg) => ApiError::Conflict(msg),
@@ -56,6 +74,8 @@ impl IntoResponse for ApiError {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            ApiError::PasswordChangeRequired => (StatusCode::FORBIDDEN, "password_change_required"),
+            ApiError::TooManyAttempts(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"),
             ApiError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             ApiError::LoreServer(e) => {
@@ -68,11 +88,12 @@ impl IntoResponse for ApiError {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal")
             }
         };
-        (
-            status,
-            Json(json!({ "error": self.to_string(), "code": code })),
-        )
-            .into_response()
+        let body = Json(json!({ "error": self.to_string(), "code": code }));
+        if let ApiError::TooManyAttempts(wait) = self {
+            let retry_after = [(header::RETRY_AFTER, wait.as_secs().max(1).to_string())];
+            return (status, retry_after, body).into_response();
+        }
+        (status, body).into_response()
     }
 }
 

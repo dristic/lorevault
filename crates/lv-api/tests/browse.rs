@@ -329,6 +329,7 @@ async fn fixture_with(public_http_url: Option<&str>) -> Fixture {
             web_url: String::new(),
             tls_cert: None,
             tls_key: None,
+            trusted_proxies: String::new(),
         },
         database: DatabaseConfig { url: String::new() },
         auth: AuthConfig {
@@ -595,7 +596,25 @@ async fn a_new_password_signs_out_every_other_device() {
     assert!(!f.signed_in(laptop_after).await);
     assert!(!f.signed_in(&relogin).await);
     assert!(f.signed_in(&admin).await);
-    assert!(f.signed_in(&f.login("third-password").await).await);
+
+    // The new password only lets them choose their own.
+    let temporary = f.login("third-password").await;
+    assert!(!f.signed_in(&temporary).await);
+    let (status, body) = f
+        .post_api(&temporary, "/auth/tokens", json!({"name": "x"}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "password_change_required");
+    let change = |new: &str| json!({"current_password": "third-password", "new_password": new});
+    let (status, _) = f
+        .post_api(&temporary, "/auth/password", change("third-password"))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = f
+        .post_api(&temporary, "/auth/password", change("fourth-password"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(f.signed_in(body["token"].as_str().unwrap()).await);
 }
 
 #[tokio::test]
@@ -745,4 +764,92 @@ async fn api_tokens_can_expire_and_be_revoked() {
     let (status, _) = f.post_api(&admin, "/auth/password/reset", reset).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(sign_in(&ci["token"]).await.is_err());
+}
+
+#[tokio::test]
+async fn admins_who_must_change_their_password_cant_use_admin_routes() {
+    let f = fixture().await;
+    let mut tx = f.storage.begin().await.unwrap();
+    tx.set_admin_flags(f.root, true, true).await.unwrap();
+    tx.commit().await.unwrap();
+    let (status, _) = f.get_api(Some(f.root), "/admin/users").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // This route takes an optional admin, and should still say what's wrong.
+    let admin = jwt::encode(&f.jwt, f.root, "root", 0).unwrap();
+    let user = json!({"username": "dave", "email": "d@example.com", "password": "password1"});
+    let (status, body) = f.post_api(&admin, "/auth/register", user).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "password_change_required");
+}
+
+#[tokio::test]
+async fn login_page_makes_users_change_a_temporary_password() {
+    let f = fixture().await;
+    PasswordProvider::new(f.storage.clone())
+        .ensure_default_admin("carol", "carol@example.com", "first-password")
+        .await
+        .unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let expires_at = now + time::Duration::minutes(10);
+    f.storage
+        .start_auth_session("abc", expires_at)
+        .await
+        .unwrap();
+    let submit = async |extra: &str| {
+        let form = format!("session=abc&login=carol&password=first-password{extra}");
+        let request = HttpRequest::post("/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap();
+        let response = f.app.clone().oneshot(request).await.unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    };
+    let token = async || {
+        let session = f.storage.get_auth_session("abc", now).await.unwrap();
+        session.unwrap().token
+    };
+
+    assert!(submit("").await.contains("must be changed"));
+    let html = submit("&new_password=second-password&confirm_password=typo").await;
+    assert!(html.contains("match"), "{html}");
+    let html = submit("&new_password=first-password&confirm_password=first-password").await;
+    assert!(html.contains("must be different"), "{html}");
+    assert_eq!(token().await, None);
+
+    let html = submit("&new_password=second-password&confirm_password=second-password").await;
+    assert!(html.contains("successful"), "{html}");
+    assert!(f.signed_in(&token().await.unwrap()).await);
+}
+
+#[tokio::test]
+async fn password_guessing_is_limited() {
+    let f = fixture().await;
+    PasswordProvider::new(f.storage.clone())
+        .register_with_password("carol", "carol@example.com", "first-password")
+        .await
+        .unwrap();
+    let login = f.login("first-password").await;
+    let attempt = async |password: &str| {
+        let body = json!({"login": "carol", "password": password});
+        let request = HttpRequest::post("/api/v1/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = f.app.clone().oneshot(request).await.unwrap();
+        let retry_after = response.headers().contains_key("retry-after");
+        (response.status(), retry_after)
+    };
+    for _ in 0..10 {
+        let (status, _) = attempt("wrong-password").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // The right password is refused too, or guessing could go on.
+    let blocked = (StatusCode::TOO_MANY_REQUESTS, true);
+    assert_eq!(attempt("first-password").await, blocked);
+    let change = json!({"current_password": "guess", "new_password": "second-password"});
+    let (status, body) = f.post_api(&login, "/auth/password", change).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    // Devices that are signed in aren't affected.
+    assert!(f.signed_in(&login).await);
 }

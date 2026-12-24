@@ -43,6 +43,7 @@ config = { workspace = true }
 sqlx = { workspace = true }
 anyhow = { workspace = true }
 url = "2.5.8"
+ipnet = "2"
 
 [dev-dependencies]
 hex = { workspace = true }

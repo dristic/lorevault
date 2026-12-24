@@ -21,7 +21,9 @@ The REST API will be available at `http://localhost:3000` and the gRPC gateway a
 
 This runs the gateway without TLS, which Lore clients only accept for `localhost`. To use LoreVault from other machines, set `LV__SERVER__PUBLIC_URL` to an `https://` address, and either mount a certificate and point `LV__SERVER__TLS_CERT` and `LV__SERVER__TLS_KEY` at it, or put a proxy that handles TLS in front.
 
-A bootstrap admin user is created on first run (`admin` / `lorevault` by default — override via `config/local.toml` or `LV__ADMIN__*` env vars).
+A bootstrap admin user is created on first run (`admin` / `lorevault` by default — override via `config/local.toml` or `LV__ADMIN__*` env vars). Its password has to be changed before the account can do anything else: run `lorevault login http://localhost:3000 --user admin`, then `lorevault passwd`, or log in with the Lore CLI and follow the login page.
+
+Wrong passwords are limited to 10 per account from one address every 15 minutes. If the REST API is behind a reverse proxy, set `LV__SERVER__TRUSTED_PROXIES` to the proxy's address so that this works per visitor.
 
 ---
 

@@ -1,14 +1,16 @@
 use axum::{
     extract::{FromRequestParts, OptionalFromRequestParts},
     http::{request::Parts, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
-use serde_json::{json, Value};
+use lv_core::models::User;
+use serde_json::json;
 use uuid::Uuid;
 
 use lv_auth::{jwt, session};
 
-use crate::state::AppState;
+use crate::{error::ApiError, state::AppState};
 
 /// Extracts the authenticated user from the `Authorization: Bearer <jwt>` header.
 ///
@@ -17,7 +19,8 @@ use crate::state::AppState;
 /// async fn my_handler(user: AuthenticatedUser, ...) -> impl IntoResponse { ... }
 /// ```
 /// Returns `401 Unauthorized` if the header is missing, malformed, or the token is expired
-/// from before the user's last password change, from a deleted API token, or only meant for lore-server.
+/// from before the user's last password change, from a deleted API token, or only
+/// meant for lore-server; or `403 Forbidden` if they must change their password.
 pub struct AuthenticatedUser {
     pub user_id: Uuid,
     pub is_admin: bool,
@@ -26,7 +29,34 @@ pub struct AuthenticatedUser {
 }
 
 impl FromRequestParts<AppState> for AuthenticatedUser {
-    type Rejection = (StatusCode, Json<Value>);
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let SignedInUser { user, via_api_key } =
+            SignedInUser::from_request_parts(parts, state).await?;
+        if user.must_change_password {
+            return Err(ApiError::PasswordChangeRequired.into_response());
+        }
+        Ok(AuthenticatedUser {
+            user_id: user.id,
+            is_admin: user.is_admin,
+            via_api_key,
+        })
+    }
+}
+
+/// Like `AuthenticatedUser`, but also lets in users who must change their
+/// password. Only for the route where they do that.
+pub struct SignedInUser {
+    pub user: User,
+    pub via_api_key: bool,
+}
+
+impl FromRequestParts<AppState> for SignedInUser {
+    type Rejection = Response;
 
     async fn from_request_parts(
         parts: &mut Parts,
@@ -61,10 +91,9 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             .map_err(|e| rejection(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
             .ok_or_else(|| rejection(StatusCode::UNAUTHORIZED, "signed out, log in again"))?;
 
-        Ok(AuthenticatedUser {
-            user_id: user.id,
-            is_admin: user.is_admin,
+        Ok(SignedInUser {
             via_api_key: claims.api_key_id.is_some(),
+            user,
         })
     }
 }
@@ -74,7 +103,7 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
 /// private repo visibility) rather than rejecting outright when no/invalid
 /// credentials are given.
 impl OptionalFromRequestParts<AppState> for AuthenticatedUser {
-    type Rejection = (StatusCode, Json<Value>);
+    type Rejection = Response;
 
     async fn from_request_parts(
         parts: &mut Parts,
@@ -82,6 +111,8 @@ impl OptionalFromRequestParts<AppState> for AuthenticatedUser {
     ) -> Result<Option<Self>, Self::Rejection> {
         match <Self as FromRequestParts<AppState>>::from_request_parts(parts, state).await {
             Ok(user) => Ok(Some(user)),
+            // Say so, rather than treating them as anonymous.
+            Err(e) if e.status() == StatusCode::FORBIDDEN => Err(e),
             Err(_) => Ok(None),
         }
     }
@@ -100,7 +131,7 @@ pub struct AdminUser {
 }
 
 impl FromRequestParts<AppState> for AdminUser {
-    type Rejection = (StatusCode, Json<Value>);
+    type Rejection = Response;
 
     async fn from_request_parts(
         parts: &mut Parts,
@@ -125,16 +156,19 @@ impl FromRequestParts<AppState> for AdminUser {
 /// gated on some other condition (a config flag) to fall back to "not an
 /// admin" rather than rejecting outright when no/invalid credentials are given.
 impl OptionalFromRequestParts<AppState> for AdminUser {
-    type Rejection = (StatusCode, Json<Value>);
+    type Rejection = Response;
 
     async fn from_request_parts(
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Option<Self>, Self::Rejection> {
-        match <Self as FromRequestParts<AppState>>::from_request_parts(parts, state).await {
-            Ok(admin) => Ok(Some(admin)),
-            Err(_) => Ok(None),
-        }
+        let user = <AuthenticatedUser as OptionalFromRequestParts<AppState>>::from_request_parts(
+            parts, state,
+        )
+        .await?;
+        Ok(user.filter(|user| user.is_admin).map(|user| AdminUser {
+            user_id: user.user_id,
+        }))
     }
 }
 
@@ -146,11 +180,11 @@ fn bearer_token(parts: &Parts) -> Option<&str> {
         .and_then(|v| v.strip_prefix("Bearer "))
 }
 
-fn rejection(status: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
+fn rejection(status: StatusCode, message: &str) -> Response {
     let code = if status == StatusCode::FORBIDDEN {
         "forbidden"
     } else {
         "unauthorized"
     };
-    (status, Json(json!({ "error": message, "code": code })))
+    (status, Json(json!({ "error": message, "code": code }))).into_response()
 }

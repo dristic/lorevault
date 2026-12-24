@@ -12,6 +12,9 @@ use crate::{
 
 /// The user a token belongs to, unless they've been signed out or the API token
 /// it came from is gone. `jwt::decode` only checks the signature and expiry.
+///
+/// Callers must also refuse users with `must_change_password` set, except to
+/// let them change it.
 #[tracing::instrument(skip_all)]
 pub async fn current_user(storage: &dyn Storage, claims: &Claims) -> Result<Option<User>> {
     let Some(user) = storage.get_user_by_id(claims.sub).await? else {
@@ -42,6 +45,9 @@ pub async fn sign_in_with_api_key(
         .await?
         .filter(|(_, key)| !key.is_expired(now))
         .ok_or(AuthError::InvalidCredentials)?;
+    if user.must_change_password {
+        return Err(AuthError::PasswordChangeRequired);
+    }
     storage.touch_api_token(user.id, key.id, now).await?;
 
     let token = jwt::encode_for_api_key(config, &user, &key)?;

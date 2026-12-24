@@ -37,6 +37,10 @@ pub struct ServerConfig {
     pub tls_cert: Option<String>,
     /// Path to the TLS private key PEM file.
     pub tls_key: Option<String>,
+    /// Comma-separated addresses or CIDR ranges of reverse proxies in front of
+    /// the REST API, whose `X-Forwarded-For` header is used for login limits.
+    #[serde(default)]
+    pub trusted_proxies: String,
 }
 
 /// Where `just certs` puts its certificate and key.

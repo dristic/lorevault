@@ -35,7 +35,7 @@ impl PasswordProvider {
         validate::email(email)?;
         validate::password(password_str)?;
 
-        let hash = password::hash(password_str)?;
+        let hash = password::hash(password_str).await?;
         let user_id = Uuid::new_v4();
         let provider_uid = email.to_lowercase();
         let credential = serde_json::to_string(&json!({ "hash": hash }))
@@ -75,7 +75,7 @@ impl PasswordProvider {
             .as_str()
             .ok_or_else(|| AuthError::Internal("malformed credential record".into()))?;
 
-        password::verify(password_str, stored_hash)?;
+        password::verify(password_str, stored_hash).await?;
 
         Ok(user)
     }
@@ -110,9 +110,15 @@ impl PasswordProvider {
             .as_str()
             .ok_or_else(|| AuthError::Internal("malformed credential record".into()))?;
 
-        password::verify(current_password, stored_hash)?;
+        password::verify(current_password, stored_hash).await?;
+        // Otherwise a password that has to be changed could be kept.
+        if new_password == current_password {
+            return Err(AuthError::Validation(
+                "the new password must be different from the current one".into(),
+            ));
+        }
 
-        let new_hash = password::hash(new_password)?;
+        let new_hash = password::hash(new_password).await?;
         let credential = serde_json::to_string(&json!({ "hash": new_hash }))
             .map_err(|e| AuthError::Internal(e.to_string()))?;
 
@@ -143,7 +149,7 @@ impl PasswordProvider {
             .await?
             .ok_or(AuthError::InvalidCredentials)?;
 
-        let new_hash = password::hash(new_password)?;
+        let new_hash = password::hash(new_password).await?;
         let credential = serde_json::to_string(&json!({ "hash": new_hash }))
             .map_err(|e| AuthError::Internal(e.to_string()))?;
 
@@ -175,7 +181,7 @@ impl PasswordProvider {
         validate::email(email)?;
         validate::password(password_str)?;
 
-        let hash = password::hash(password_str)?;
+        let hash = password::hash(password_str).await?;
         let user_id = Uuid::new_v4();
         let provider_uid = email.to_lowercase();
         let credential = serde_json::to_string(&json!({ "hash": hash }))

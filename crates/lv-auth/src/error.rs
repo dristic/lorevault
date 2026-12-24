@@ -6,6 +6,9 @@ pub enum AuthError {
     #[error("invalid credentials")]
     InvalidCredentials,
 
+    #[error("password must be changed first")]
+    PasswordChangeRequired,
+
     #[error("token expired")]
     TokenExpired,
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, future::Future, net::IpAddr};
 
 use axum::{
     extract::{Path, Query, State},
@@ -15,13 +15,14 @@ use lv_api_types::auth::{
     AuthResponse, ChangePasswordRequest, CreateTokenRequest, CreateTokenResponse, LoginRequest,
     RegisterRequest, ResetPasswordRequest,
 };
-use lv_auth::{jwt, provider::NewUser, token as api_token};
+use lv_auth::{error::AuthError, jwt, provider::NewUser, token as api_token};
 
 use lv_core::models::User;
 
 use crate::{
     error::{ApiError, Result},
-    extractors::{AdminUser, AuthenticatedUser},
+    extractors::{AdminUser, AuthenticatedUser, SignedInUser},
+    login_limit::ClientAddress,
     state::AppState,
 };
 
@@ -62,14 +63,14 @@ pub async fn register(
 /// making the change can stay signed in.
 pub async fn change_password(
     State(state): State<AppState>,
-    user: AuthenticatedUser,
+    ClientAddress(address): ClientAddress,
+    SignedInUser { user, .. }: SignedInUser,
     Json(req): Json<ChangePasswordRequest>,
 ) -> Result<Json<AuthResponse>> {
-    let user = state
+    let change = state
         .auth
-        .change_password(user.user_id, &req.current_password, &req.new_password)
-        .await
-        .map_err(ApiError::from)?;
+        .change_password(user.id, &req.current_password, &req.new_password);
+    let user = limited(&state, address, &user.username, change).await?;
 
     login_response(&state, &user)
 }
@@ -99,13 +100,10 @@ pub async fn reset_password(
 
 pub async fn login(
     State(state): State<AppState>,
+    ClientAddress(address): ClientAddress,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<AuthResponse>> {
-    let user = state
-        .auth
-        .authenticate(json!({ "login": req.login, "password": req.password }))
-        .await
-        .map_err(ApiError::from)?;
+    let user = authenticate(&state, address, &req.login, &req.password).await?;
 
     login_response(&state, &user)
 }
@@ -175,21 +173,48 @@ pub struct BrowserLoginForm {
     pub login: String,
     pub password: String,
     pub session: String,
+    /// Set when the user was asked to change their password.
+    pub new_password: Option<String>,
+    pub confirm_password: Option<String>,
 }
 
 /// `POST /login` — authenticate and complete the session so the CLI can poll it.
+/// Users who must change their password are asked to do that first.
 pub async fn browser_login_submit(
     State(state): State<AppState>,
+    ClientAddress(address): ClientAddress,
     Form(form): Form<BrowserLoginForm>,
 ) -> Html<String> {
-    let user = match state
-        .auth
-        .authenticate(json!({ "login": form.login, "password": form.password }))
-        .await
-    {
+    let mut user = match authenticate(&state, address, &form.login, &form.password).await {
         Ok(user) => user,
-        Err(_) => return Html(login_form_html(&form.session, Some("Invalid credentials."))),
+        Err(e) => {
+            let message = match e {
+                ApiError::Unauthorized => "Invalid credentials.".to_string(),
+                ApiError::TooManyAttempts(_) => format!("{e}."),
+                _ => "Internal error.".to_string(),
+            };
+            return Html(login_form_html(&form.session, Some(&message)));
+        }
     };
+
+    if user.must_change_password {
+        let ask_again = |error| Html(change_password_form_html(&form.session, &form.login, error));
+        let Some(new_password) = &form.new_password else {
+            return ask_again(None);
+        };
+        if form.confirm_password.as_ref() != Some(new_password) {
+            return ask_again(Some("The new passwords don't match."));
+        }
+        user = match state
+            .auth
+            .change_password(user.id, &form.password, new_password)
+            .await
+        {
+            Ok(user) => user,
+            Err(AuthError::Validation(message)) => return ask_again(Some(&message)),
+            Err(_) => return ask_again(Some("Internal error.")),
+        };
+    }
 
     let token = match issue_jwt(&state, user.id, &user.username, user.session_version) {
         Ok(t) => t,
@@ -207,6 +232,42 @@ pub async fn browser_login_submit(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+async fn authenticate(
+    state: &AppState,
+    address: IpAddr,
+    login: &str,
+    password: &str,
+) -> Result<User> {
+    let check = state
+        .auth
+        .authenticate(json!({ "login": login, "password": password }));
+    limited(state, address, login, check).await
+}
+
+/// Runs `check`, which tests a password for `account`, unless there have been
+/// too many wrong ones.
+async fn limited<T>(
+    state: &AppState,
+    address: IpAddr,
+    account: &str,
+    check: impl Future<Output = lv_auth::error::Result<T>>,
+) -> Result<T> {
+    let attempt = state
+        .login_limiter
+        .start(address, account)
+        .map_err(|wait| {
+            tracing::warn!(%address, "too many wrong passwords");
+            ApiError::TooManyAttempts(wait)
+        })?;
+    let result = check.await;
+    match &result {
+        Ok(_) => attempt.succeeded(),
+        Err(AuthError::InvalidCredentials) => {}
+        Err(_) => attempt.cancel(),
+    }
+    result.map_err(ApiError::from)
+}
 
 fn login_response(state: &AppState, user: &User) -> Result<Json<AuthResponse>> {
     Ok(Json(AuthResponse {
@@ -226,13 +287,57 @@ fn issue_jwt(
         .map_err(|e| ApiError::Internal(anyhow::anyhow!(e.to_string())))
 }
 
-/// `session` comes straight from the URL, so it's escaped here.
 fn login_form_html(session: &str, error: Option<&str>) -> String {
-    let session = escape_html(session);
-    let error_html = match error {
-        Some(msg) => format!(r#"<p style="color:red">{msg}</p>"#),
-        None => String::new(),
-    };
+    form_html(
+        "Sign in to authorise the Lore CLI.",
+        "Sign in",
+        &[("session", session)],
+        r#"<label>Username or email
+      <input type="text" name="login" autocomplete="username" autofocus>
+    </label>
+    <label>Password
+      <input type="password" name="password" autocomplete="current-password">
+    </label>"#,
+        error,
+    )
+}
+
+fn change_password_form_html(session: &str, login: &str, error: Option<&str>) -> String {
+    form_html(
+        "Your password must be changed before you can continue.",
+        "Change password and sign in",
+        &[("session", session), ("login", login)],
+        r#"<label>Current password
+      <input type="password" name="password" autocomplete="current-password" autofocus>
+    </label>
+    <label>New password
+      <input type="password" name="new_password" autocomplete="new-password">
+    </label>
+    <label>Confirm new password
+      <input type="password" name="confirm_password" autocomplete="new-password">
+    </label>"#,
+        error,
+    )
+}
+
+/// `hidden` values and `error` are escaped here. The rest must be trusted HTML.
+fn form_html(
+    intro: &str,
+    button: &str,
+    hidden: &[(&str, &str)],
+    fields: &str,
+    error: Option<&str>,
+) -> String {
+    let error_html = error.map_or(String::new(), |message| {
+        format!(r#"<p style="color:red">{}</p>"#, escape_html(message))
+    });
+    let hidden_html: String = hidden
+        .iter()
+        .map(|(name, value)| {
+            let value = escape_html(value);
+            format!(r#"<input type="hidden" name="{name}" value="{value}">"#)
+        })
+        .collect();
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -247,17 +352,12 @@ fn login_form_html(session: &str, error: Option<&str>) -> String {
 </head>
 <body>
   <h2>LoreVault</h2>
-  <p>Sign in to authorise the Lore CLI.</p>
+  <p>{intro}</p>
   {error_html}
   <form method="POST" action="/login">
-    <input type="hidden" name="session" value="{session}">
-    <label>Username or email
-      <input type="text" name="login" autocomplete="username" autofocus>
-    </label>
-    <label>Password
-      <input type="password" name="password" autocomplete="current-password">
-    </label>
-    <button type="submit">Sign in</button>
+    {hidden_html}
+    {fields}
+    <button type="submit">{button}</button>
   </form>
 </body>
 </html>"#
