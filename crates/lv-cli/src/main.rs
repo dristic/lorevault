@@ -6,6 +6,7 @@ mod pagination;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 use client::ApiClient;
 use config::CliConfig;
@@ -135,7 +136,18 @@ enum TokensCommand {
         page: PageArgs,
     },
     /// Create a new API token (the raw value is shown once).
-    Create { name: String },
+    Create {
+        name: String,
+        /// Stop the token working after this many days. Omit for one that
+        /// never expires.
+        #[arg(long, value_name = "DAYS")]
+        expires_in_days: Option<u32>,
+    },
+    /// Revoke an API token, and sign out anything that signed in with it.
+    Revoke {
+        /// The token's ID, from `tokens list`.
+        id: Uuid,
+    },
 }
 
 #[derive(Subcommand)]
@@ -173,7 +185,8 @@ enum AdminUsersCommand {
         username: String,
         action: AdminAction,
     },
-    /// Reset another user's password (forces them to change it at next login).
+    /// Reset another user's password (forces them to change it at next login)
+    /// and revoke their API tokens.
     ResetPassword {
         username: String,
         /// Omit to be prompted instead of passing it on the command line to
@@ -244,7 +257,11 @@ async fn main() -> anyhow::Result<()> {
                 TokensCommand::List { page } => {
                     commands::tokens::list(&client, page.limit, page.cursor).await
                 }
-                TokensCommand::Create { name } => commands::tokens::create(&client, name).await,
+                TokensCommand::Create {
+                    name,
+                    expires_in_days,
+                } => commands::tokens::create(&client, name, expires_in_days).await,
+                TokensCommand::Revoke { id } => commands::tokens::revoke(&client, id).await,
             }
         }
         Command::Admin { command } => {

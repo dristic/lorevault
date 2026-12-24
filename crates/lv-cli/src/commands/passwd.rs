@@ -26,7 +26,7 @@ pub async fn run(client: &ApiClient) -> anyhow::Result<()> {
     cfg.token = Some(resp.token);
     cfg.save()?;
 
-    println!("Password changed. Every other device has been signed out.");
+    println!("Password changed. Every other device has been signed out. Your API tokens still work: use `lorevault tokens revoke` to stop them.");
 
     Ok(())
 }

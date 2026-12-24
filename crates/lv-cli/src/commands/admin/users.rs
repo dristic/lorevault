@@ -103,7 +103,7 @@ pub async fn reset_password(
         )
         .await?;
 
-    println!("Password reset for {username}. They have been signed out everywhere and must change it at next login.");
+    println!("Password reset for {username}. They have been signed out everywhere, their API tokens have been revoked, and they must change it at next login.");
 
     Ok(())
 }

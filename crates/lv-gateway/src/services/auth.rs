@@ -65,15 +65,24 @@ async fn require_current(
     state: &GatewayState,
     claims: &lv_auth::jwt::Claims,
 ) -> Result<(), Status> {
-    let user = state
-        .storage
-        .get_user_by_id(claims.sub)
+    lv_auth::session::current_user(&*state.storage, claims)
         .await
-        .map_err(map_storage_err)?;
-    match user {
-        Some(user) if claims.is_current_for(&user) => Ok(()),
-        _ => Err(Status::unauthenticated("signed out, log in again")),
-    }
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map(|_| ())
+        .ok_or_else(|| Status::unauthenticated("signed out, log in again"))
+}
+
+async fn sign_in_with_api_key(state: &GatewayState, api_key: &str) -> Result<UserToken, Status> {
+    let (token, claims) =
+        lv_auth::session::sign_in_with_api_key(&*state.storage, &state.jwt, api_key)
+            .await
+            .map_err(|e| match e {
+                lv_auth::error::AuthError::InvalidCredentials => {
+                    Status::unauthenticated("invalid api key")
+                }
+                e => Status::internal(e.to_string()),
+            })?;
+    Ok(make_user_token(&claims, token))
 }
 
 pub(crate) async fn resolve_repo_permission(
@@ -120,28 +129,9 @@ impl UrcAuthApi for AuthApiImpl {
         request: Request<ExchangeApiKeyForUserTokenRequest>,
     ) -> Result<Response<ExchangeApiKeyForUserTokenResponse>, Status> {
         let api_key = request.into_inner().api_key;
-        let hash = lv_auth::token::hash_api_token(&api_key);
-
-        let user = self
-            .state
-            .storage
-            .find_user_by_token_hash(&hash)
-            .await
-            .map_err(map_storage_err)?
-            .ok_or_else(|| Status::unauthenticated("invalid api key"))?;
-
-        let token_str = lv_auth::jwt::encode(
-            &self.state.jwt,
-            user.id,
-            &user.username,
-            user.session_version,
-        )
-        .map_err(|e| Status::internal(e.to_string()))?;
-        let claims = lv_auth::jwt::decode(&self.state.jwt, &token_str)
-            .map_err(|_| Status::internal("failed to decode freshly issued token"))?;
-
+        let user_token = sign_in_with_api_key(&self.state, &api_key).await?;
         Ok(Response::new(ExchangeApiKeyForUserTokenResponse {
-            user_token: Some(make_user_token(&claims, token_str)),
+            user_token: Some(user_token),
         }))
     }
 
@@ -181,14 +171,8 @@ impl UrcAuthApi for AuthApiImpl {
             }
         }
 
-        let token_str = lv_auth::jwt::encode_scoped(
-            &self.state.jwt,
-            base_claims.sub,
-            &base_claims.preferred_username,
-            base_claims.session_version,
-            grants,
-        )
-        .map_err(|e| Status::internal(e.to_string()))?;
+        let token_str = lv_auth::jwt::encode_scoped(&self.state.jwt, &base_claims, grants)
+            .map_err(|e| Status::internal(e.to_string()))?;
         let scoped_claims = lv_auth::jwt::decode(&self.state.jwt, &token_str)
             .map_err(|_| Status::internal("failed to decode freshly issued token"))?;
 
@@ -292,27 +276,9 @@ impl UrcAuthApi for AuthApiImpl {
         let req = request.into_inner();
         match req.token_type.as_str() {
             "api-key" => {
-                let hash = lv_auth::token::hash_api_token(&req.external_token);
-                let user = self
-                    .state
-                    .storage
-                    .find_user_by_token_hash(&hash)
-                    .await
-                    .map_err(map_storage_err)?
-                    .ok_or_else(|| Status::unauthenticated("invalid api key"))?;
-
-                let token_str = lv_auth::jwt::encode(
-                    &self.state.jwt,
-                    user.id,
-                    &user.username,
-                    user.session_version,
-                )
-                .map_err(|e| Status::internal(e.to_string()))?;
-                let claims = lv_auth::jwt::decode(&self.state.jwt, &token_str)
-                    .map_err(|_| Status::internal("failed to decode freshly issued token"))?;
-
+                let user_token = sign_in_with_api_key(&self.state, &req.external_token).await?;
                 Ok(Response::new(ExchangeExternalTokenForUserTokenResponse {
-                    user_token: Some(make_user_token(&claims, token_str)),
+                    user_token: Some(user_token),
                 }))
             }
             other => Err(Status::unimplemented(format!(
@@ -565,7 +531,7 @@ mod tests {
         let (key, hash) = lv_auth::token::generate_api_token();
         state
             .storage
-            .insert_api_token(Uuid::new_v4(), user, "ci", &hash)
+            .insert_api_token(Uuid::new_v4(), user, "ci", &hash, None)
             .await
             .unwrap();
         let api = AuthApiImpl {
@@ -665,7 +631,7 @@ mod tests {
         let hash = lv_auth::token::hash_api_token("lv_test-token");
         state
             .storage
-            .insert_api_token(Uuid::new_v4(), user_id, "ci", &hash)
+            .insert_api_token(Uuid::new_v4(), user_id, "ci", &hash, None)
             .await
             .unwrap();
 
@@ -680,6 +646,70 @@ mod tests {
             .into_inner();
 
         assert_eq!(response.user_token.unwrap().user_id, user_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn api_keys_and_tokens_from_them_stop_together() {
+        let state = test_state().await;
+        let user = Uuid::new_v4();
+        let mut tx = state.storage.begin().await.unwrap();
+        tx.insert_user(user, "alice", "alice@example.com")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let now = OffsetDateTime::now_utc();
+        let add = async |raw: &str, expires_at| {
+            let id = Uuid::new_v4();
+            let hash = lv_auth::token::hash_api_token(raw);
+            state
+                .storage
+                .insert_api_token(id, user, raw, &hash, expires_at)
+                .await
+                .unwrap();
+            id
+        };
+        add("lv_expired", Some(now - Duration::seconds(1))).await;
+        let ci = add("lv_ci", Some(now + Duration::days(1))).await;
+        add("lv_other", None).await;
+
+        let err = sign_in_with_api_key(&state, "lv_expired")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        let ci_login = sign_in_with_api_key(&state, "lv_ci").await.unwrap();
+        let other_login = sign_in_with_api_key(&state, "lv_other").await.unwrap();
+        let api = AuthApiImpl {
+            state: state.clone(),
+        };
+        let mut request = Request::new(ExchangeUserTokenForMultiresourceTokenRequest {
+            resource_id: vec![],
+        });
+        let bearer = format!("Bearer {}", ci_login.user_token);
+        request
+            .metadata_mut()
+            .insert("authorization", bearer.parse().unwrap());
+        let ci_scoped = api
+            .exchange_user_token_for_multiresource_token(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .token
+            .unwrap();
+
+        let works = async |token: &UserToken| {
+            let mut meta = tonic::metadata::MetadataMap::new();
+            let bearer = format!("Bearer {}", token.user_token);
+            meta.insert("authorization", bearer.parse().unwrap());
+            authenticate(&state, &meta).await.is_ok()
+        };
+        assert!(works(&ci_login).await && works(&ci_scoped).await);
+
+        state.storage.delete_api_token(user, ci).await.unwrap();
+        assert!(sign_in_with_api_key(&state, "lv_ci").await.is_err());
+        assert!(!works(&ci_login).await);
+        assert!(!works(&ci_scoped).await);
+        assert!(works(&other_login).await);
     }
 
     /// Exchanges `user_id`'s identity token for one scoped to `repo_ids` and

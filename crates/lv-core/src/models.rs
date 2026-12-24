@@ -26,6 +26,20 @@ pub struct ApiTokenSummary {
     pub expires_at: Option<OffsetDateTime>,
 }
 
+/// What decides whether an API token still works, and logins made with it too.
+#[derive(Debug, Clone, Copy)]
+pub struct ApiKey {
+    pub id: Uuid,
+    /// `None` if it never expires.
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+impl ApiKey {
+    pub fn is_expired(&self, now: OffsetDateTime) -> bool {
+        self.expires_at.is_some_and(|at| at <= now)
+    }
+}
+
 // ── Repositories ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]

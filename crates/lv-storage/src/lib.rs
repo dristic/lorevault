@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use lv_core::models::{
-    ApiTokenSummary, AuthSession, RepoMember, RepoRole, Repository, User, UserRepository,
+    ApiKey, ApiTokenSummary, AuthSession, RepoMember, RepoRole, Repository, User, UserRepository,
     Visibility,
 };
 use lv_core::pagination::Page;
@@ -37,8 +37,16 @@ pub trait Storage: Send + Sync + 'static {
         user_id: Uuid,
         name: &str,
         token_hash: &str,
+        expires_at: Option<OffsetDateTime>,
     ) -> Result<()>;
-    async fn find_user_by_token_hash(&self, token_hash: &str) -> Result<Option<User>>;
+    /// Also finds expired tokens: callers check [`ApiKey::is_expired`].
+    async fn find_api_key_by_hash(&self, token_hash: &str) -> Result<Option<(User, ApiKey)>>;
+    /// Also finds expired tokens: callers check [`ApiKey::is_expired`].
+    async fn get_api_key(&self, user_id: Uuid, id: Uuid) -> Result<Option<ApiKey>>;
+    /// Records that a token was just used.
+    async fn touch_api_token(&self, user_id: Uuid, id: Uuid, now: OffsetDateTime) -> Result<()>;
+    /// `NotFound` if `user_id` has no such token.
+    async fn delete_api_token(&self, user_id: Uuid, id: Uuid) -> Result<()>;
     async fn list_api_tokens(
         &self,
         user_id: Uuid,
@@ -156,6 +164,8 @@ pub trait StorageTx: Send {
     /// Invalidates every login token `user_id` has been issued so far, and
     /// returns the session version that new ones need.
     async fn revoke_logins(&mut self, user_id: Uuid) -> Result<i64>;
+    /// Deletes every API token `user_id` has.
+    async fn delete_api_tokens(&mut self, user_id: Uuid) -> Result<()>;
 
     async fn commit(&mut self) -> Result<()>;
 }

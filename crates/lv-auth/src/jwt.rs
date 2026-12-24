@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use lv_core::models::User;
+use lv_core::models::{ApiKey, User};
 
 use crate::error::{AuthError, Result};
 
@@ -52,6 +52,9 @@ pub struct Claims {
     /// it's empty when the user had no access to any repo they asked for.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub repo_scoped: bool,
+    /// The API token this came from, if any. Deleting that token ends this one.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub api_key_id: Option<Uuid>,
     /// The user's `session_version` when this was issued. Absent from older
     /// tokens, which count as version 0.
     #[serde(default)]
@@ -59,9 +62,9 @@ pub struct Claims {
 }
 
 impl Claims {
-    /// Whether `user`, as currently stored, is still signed in with this token.
-    /// `decode` can't tell: it only checks the signature and expiry.
-    pub fn is_current_for(&self, user: &User) -> bool {
+    /// Whether this was issued since `user` was last signed out. Use
+    /// [`crate::session::current_user`] to check that a token still works.
+    pub(crate) fn is_current_for(&self, user: &User) -> bool {
         self.sub == user.id && self.session_version == user.session_version
     }
 
@@ -158,6 +161,7 @@ pub fn encode(
         idp: String::new(),
         is_service_account: false,
         repo_scoped: false,
+        api_key_id: None,
         session_version,
     };
 
@@ -167,7 +171,37 @@ pub fn encode(
         .map_err(|e| AuthError::Internal(e.to_string()))
 }
 
-/// Encode a token carrying per-repository grants as `(repo_id, permissions)`.
+/// Encode a login made with an API token. It ends when the API token does.
+pub fn encode_for_api_key(config: &JwtConfig, user: &User, key: &ApiKey) -> Result<String> {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let ttl_end = now + config.ttl_seconds;
+    let claims = Claims {
+        iss: config.issuer.clone(),
+        aud: config.audience.clone(),
+        sub: user.id,
+        name: user.username.clone(),
+        preferred_username: user.username.clone(),
+        env: config.issuer.clone(),
+        iat: now,
+        exp: key
+            .expires_at
+            .map_or(ttl_end, |at| at.unix_timestamp().min(ttl_end)),
+        resources: vec![],
+        idp: String::new(),
+        is_service_account: false,
+        repo_scoped: false,
+        api_key_id: Some(key.id),
+        session_version: user.session_version,
+    };
+
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some("1".to_string());
+    jsonwebtoken::encode(&header, &claims, &config.encoding_key)
+        .map_err(|e| AuthError::Internal(e.to_string()))
+}
+
+/// Encode a token carrying per-repository grants as `(repo_id, permissions)`,
+/// for the user signed in with `login`.
 ///
 /// lore-server trusts the `resources` claim as the final answer and does not
 /// call back to check it, so callers must pass only grants the user really
@@ -175,9 +209,7 @@ pub fn encode(
 /// identity token and checks online.
 pub fn encode_scoped(
     config: &JwtConfig,
-    user_id: Uuid,
-    username: &str,
-    session_version: i64,
+    login: &Claims,
     grants: Vec<(Uuid, Vec<String>)>,
 ) -> Result<String> {
     let now = OffsetDateTime::now_utc().unix_timestamp();
@@ -190,20 +222,27 @@ pub fn encode_scoped(
         })
         .collect::<Vec<LoreResourcePermission>>();
 
+    let mut exp = now + config.repo_ttl_seconds;
+    if login.api_key_id.is_some() {
+        // Don't outlive the API token, which might expire before then.
+        exp = exp.min(login.exp);
+    }
+
     let claims = Claims {
         iss: config.issuer.clone(),
         aud: config.audience.clone(),
-        sub: user_id,
-        name: username.to_string(),
-        preferred_username: username.to_string(),
+        sub: login.sub,
+        name: login.name.clone(),
+        preferred_username: login.name.clone(),
         env: config.issuer.clone(),
         iat: now,
-        exp: now + config.repo_ttl_seconds,
+        exp,
         resources,
         idp: String::new(),
         is_service_account: false,
         repo_scoped: true,
-        session_version,
+        api_key_id: login.api_key_id,
+        session_version: login.session_version,
     };
 
     let mut header = Header::new(Algorithm::RS256);
@@ -237,6 +276,7 @@ pub fn encode_service(
         idp: String::new(),
         is_service_account: true,
         repo_scoped: true,
+        api_key_id: None,
         // Only lore-server sees these, and it doesn't check the version.
         session_version: 0,
     };
@@ -308,6 +348,46 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
         .unwrap()
     }
 
+    fn login(config: &JwtConfig, user_id: Uuid) -> Claims {
+        decode(config, &encode(config, user_id, "bob", 0).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn tokens_from_an_api_key_expire_with_it() {
+        let config = test_config(3600);
+        let now = OffsetDateTime::now_utc();
+        let user = User {
+            id: Uuid::new_v4(),
+            username: "bob".into(),
+            email: "bob@example.com".into(),
+            is_admin: false,
+            must_change_password: false,
+            session_version: 3,
+            created_at: now,
+        };
+        for (expires_in, login_ttl, scoped_ttl) in [
+            (None, 3600, 1800),
+            (Some(600), 600, 600),
+            (Some(99_999), 3600, 1800),
+        ] {
+            let key = ApiKey {
+                id: Uuid::new_v4(),
+                expires_at: expires_in.map(|s| now + time::Duration::seconds(s)),
+            };
+            let login = encode_for_api_key(&config, &user, &key).unwrap();
+            let login = decode(&config, &login).unwrap();
+            assert!(login.is_login());
+            let scoped = encode_scoped(&config, &login, vec![]).unwrap();
+            let scoped = decode(&config, &scoped).unwrap();
+            for (claims, ttl) in [(login, login_ttl), (scoped, scoped_ttl)] {
+                assert_eq!(claims.api_key_id, Some(key.id));
+                assert_eq!(claims.session_version, 3);
+                // The clock may tick over between the two readings of it.
+                assert!((claims.exp - now.unix_timestamp() - ttl).abs() <= 1);
+            }
+        }
+    }
+
     #[test]
     fn encode_then_decode_roundtrips_claims() {
         let config = test_config(3600);
@@ -330,10 +410,10 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
         for (token, is_login) in [
             (encode(&config, user, "bob", 0), true),
             (
-                encode_scoped(&config, user, "bob", 0, vec![(repo, read)]),
+                encode_scoped(&config, &login(&config, user), vec![(repo, read)]),
                 false,
             ),
-            (encode_scoped(&config, user, "bob", 0, vec![]), false),
+            (encode_scoped(&config, &login(&config, user), vec![]), false),
             (encode_service(&config, user, repo, 60), false),
         ] {
             let claims = decode(&config, &token.unwrap()).unwrap();
@@ -346,7 +426,7 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
         let config = test_config(3600);
         let repo_id = Uuid::new_v4();
         let grants = vec![(repo_id, vec!["read".to_string()])];
-        let token = encode_scoped(&config, Uuid::new_v4(), "bob", 0, grants).unwrap();
+        let token = encode_scoped(&config, &login(&config, Uuid::new_v4()), grants).unwrap();
 
         let claims = decode(&config, &token).unwrap();
         assert_eq!(claims.resources.len(), 1);
@@ -365,7 +445,7 @@ u8tgI2zyRqyWT4Jf9qqqFVw=
         let service = encode_service(&config, user, repo, 60).unwrap();
         assert!(decode(&config, &service).unwrap().is_service_account);
 
-        let scoped = encode_scoped(&config, user, "bob", 0, vec![(repo, vec![])]).unwrap();
+        let scoped = encode_scoped(&config, &login(&config, user), vec![(repo, vec![])]).unwrap();
         for token in [encode(&config, user, "bob", 0).unwrap(), scoped] {
             assert!(!decode(&config, &token).unwrap().is_service_account);
         }

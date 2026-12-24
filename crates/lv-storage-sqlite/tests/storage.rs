@@ -214,21 +214,29 @@ async fn user_identity_lookup_by_username_or_email() {
 async fn api_token_roundtrip() {
     let storage = test_storage().await;
     let user_id = insert_user(&storage, "alice", "alice@example.com").await;
+    let id = Uuid::new_v4();
+    let last_used = OffsetDateTime::now_utc();
+    let expires_at = last_used + Duration::days(30);
 
     storage
-        .insert_api_token(Uuid::new_v4(), user_id, "ci-token", "hash-abc")
+        .insert_api_token(id, user_id, "ci-token", "hash-abc", Some(expires_at))
         .await
         .unwrap();
 
-    let found = storage
-        .find_user_by_token_hash("hash-abc")
+    let (found, key) = storage
+        .find_api_key_by_hash("hash-abc")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(found.id, user_id);
+    assert_eq!((key.id, key.expires_at), (id, Some(expires_at)));
+    storage
+        .touch_api_token(user_id, id, last_used)
+        .await
+        .unwrap();
 
     assert!(storage
-        .find_user_by_token_hash("does-not-exist")
+        .find_api_key_by_hash("does-not-exist")
         .await
         .unwrap()
         .is_none());
@@ -236,7 +244,18 @@ async fn api_token_roundtrip() {
     let tokens = storage.list_api_tokens(user_id, 50, None).await.unwrap();
     assert_eq!(tokens.items.len(), 1);
     assert_eq!(tokens.items[0].name, "ci-token");
+    assert_eq!(tokens.items[0].last_used, Some(last_used));
+    assert_eq!(tokens.items[0].expires_at, Some(expires_at));
     assert!(tokens.next_cursor.is_none());
+
+    // Only the token's own user can see or delete it.
+    let bob = insert_user(&storage, "bob", "bob@example.com").await;
+    assert!(storage.get_api_key(bob, id).await.unwrap().is_none());
+    let result = storage.delete_api_token(bob, id).await;
+    assert!(matches!(result, Err(StorageError::NotFound)));
+    assert!(storage.get_api_key(user_id, id).await.unwrap().is_some());
+    storage.delete_api_token(user_id, id).await.unwrap();
+    assert!(storage.get_api_key(user_id, id).await.unwrap().is_none());
 }
 
 #[tokio::test]

@@ -3,11 +3,10 @@ use axum::{
     http::{request::Parts, StatusCode},
     Json,
 };
-use lv_core::models::User;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use lv_auth::jwt;
+use lv_auth::{jwt, session};
 
 use crate::state::AppState;
 
@@ -18,19 +17,12 @@ use crate::state::AppState;
 /// async fn my_handler(user: AuthenticatedUser, ...) -> impl IntoResponse { ... }
 /// ```
 /// Returns `401 Unauthorized` if the header is missing, malformed, or the token is expired
-/// from before the user's last password change, or only meant for lore-server.
+/// from before the user's last password change, from a deleted API token, or only meant for lore-server.
 pub struct AuthenticatedUser {
     pub user_id: Uuid,
     pub is_admin: bool,
-}
-
-impl From<User> for AuthenticatedUser {
-    fn from(value: User) -> Self {
-        AuthenticatedUser {
-            user_id: value.id,
-            is_admin: value.is_admin,
-        }
-    }
+    /// Signed in with an API token rather than a password.
+    pub via_api_key: bool,
 }
 
 impl FromRequestParts<AppState> for AuthenticatedUser {
@@ -64,20 +56,16 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             ));
         }
 
-        let user = state
-            .storage
-            .get_user_by_id(claims.sub)
+        let user = session::current_user(&*state.storage, &claims)
             .await
             .map_err(|e| rejection(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-            .ok_or_else(|| rejection(StatusCode::UNAUTHORIZED, "user not found"))?;
-        if !claims.is_current_for(&user) {
-            return Err(rejection(
-                StatusCode::UNAUTHORIZED,
-                "signed out because the password was changed",
-            ));
-        }
+            .ok_or_else(|| rejection(StatusCode::UNAUTHORIZED, "signed out, log in again"))?;
 
-        Ok(user.into())
+        Ok(AuthenticatedUser {
+            user_id: user.id,
+            is_admin: user.is_admin,
+            via_api_key: claims.api_key_id.is_some(),
+        })
     }
 }
 

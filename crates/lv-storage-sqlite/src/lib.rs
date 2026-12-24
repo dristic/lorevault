@@ -8,7 +8,7 @@ use uuid::fmt::Hyphenated;
 use uuid::Uuid;
 
 use lv_core::models::{
-    ApiTokenSummary, AuthSession, RepoMember, RepoRole, Repository, User, UserRepository,
+    ApiKey, ApiTokenSummary, AuthSession, RepoMember, RepoRole, Repository, User, UserRepository,
     Visibility,
 };
 use lv_core::pagination::{decode_cursor, encode_cursor, Page};
@@ -290,43 +290,74 @@ impl Storage for SqliteStorage {
         user_id: Uuid,
         name: &str,
         token_hash: &str,
+        expires_at: Option<OffsetDateTime>,
     ) -> Result<()> {
-        sqlx::query("INSERT INTO api_tokens (id, user_id, name, token_hash) VALUES (?, ?, ?, ?)")
+        sqlx::query(
+            "INSERT INTO api_tokens (id, user_id, name, token_hash, expires_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id.hyphenated())
+        .bind(user_id.hyphenated())
+        .bind(name)
+        .bind(token_hash)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn find_api_key_by_hash(&self, token_hash: &str) -> Result<Option<(User, ApiKey)>> {
+        let row: Option<(Hyphenated, Hyphenated, Option<OffsetDateTime>)> =
+            sqlx::query_as("SELECT user_id, id, expires_at FROM api_tokens WHERE token_hash = ?")
+                .bind(token_hash)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
+        let Some((user_id, id, expires_at)) = row else {
+            return Ok(None);
+        };
+        let key = ApiKey {
+            id: id.into_uuid(),
+            expires_at,
+        };
+        let user = self.get_user_by_id(user_id.into_uuid()).await?;
+        Ok(user.map(|user| (user, key)))
+    }
+
+    async fn get_api_key(&self, user_id: Uuid, id: Uuid) -> Result<Option<ApiKey>> {
+        let expires_at: Option<Option<OffsetDateTime>> =
+            sqlx::query_scalar("SELECT expires_at FROM api_tokens WHERE id = ? AND user_id = ?")
+                .bind(id.hyphenated())
+                .bind(user_id.hyphenated())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
+        Ok(expires_at.map(|expires_at| ApiKey { id, expires_at }))
+    }
+
+    async fn touch_api_token(&self, user_id: Uuid, id: Uuid, now: OffsetDateTime) -> Result<()> {
+        sqlx::query("UPDATE api_tokens SET last_used = ? WHERE id = ? AND user_id = ?")
+            .bind(now)
             .bind(id.hyphenated())
             .bind(user_id.hyphenated())
-            .bind(name)
-            .bind(token_hash)
             .execute(&self.pool)
             .await
             .map_err(map_sqlx_err)?;
         Ok(())
     }
 
-    async fn find_user_by_token_hash(&self, token_hash: &str) -> Result<Option<User>> {
-        let row: Option<(Hyphenated, String, String, bool, bool, i64, OffsetDateTime)> = sqlx::query_as(
-            r#"SELECT u.id, u.username, u.email, u.is_admin, u.must_change_password, u.session_version, u.created_at
-               FROM api_tokens t
-               JOIN users u ON u.id = t.user_id
-               WHERE t.token_hash = ?"#,
-        )
-        .bind(token_hash)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        Ok(row.map(
-            |(id, username, email, is_admin, must_change_password, session_version, created_at)| {
-                row_to_user(
-                    id,
-                    username,
-                    email,
-                    is_admin,
-                    must_change_password,
-                    session_version,
-                    created_at,
-                )
-            },
-        ))
+    async fn delete_api_token(&self, user_id: Uuid, id: Uuid) -> Result<()> {
+        let result = sqlx::query("DELETE FROM api_tokens WHERE id = ? AND user_id = ?")
+            .bind(id.hyphenated())
+            .bind(user_id.hyphenated())
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::NotFound);
+        }
+        Ok(())
     }
 
     async fn list_api_tokens(
@@ -924,6 +955,16 @@ impl StorageTx for SqliteStorageTx {
         .fetch_one(conn)
         .await
         .map_err(map_sqlx_err)
+    }
+
+    async fn delete_api_tokens(&mut self, user_id: Uuid) -> Result<()> {
+        let conn = self.conn()?;
+        sqlx::query("DELETE FROM api_tokens WHERE user_id = ?")
+            .bind(user_id.hyphenated())
+            .execute(conn)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
     }
 
     async fn commit(&mut self) -> Result<()> {

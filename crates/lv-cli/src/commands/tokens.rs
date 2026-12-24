@@ -5,6 +5,7 @@ use lv_api_types::{
     users::TokenSummary,
 };
 use tabwriter::TabWriter;
+use uuid::Uuid;
 
 use crate::client::ApiClient;
 use crate::pagination;
@@ -19,7 +20,7 @@ pub async fn list(
             .await?;
 
     let mut tw = TabWriter::new(std::io::stdout());
-    writeln!(tw, "NAME\tCREATED\tLAST USED\tEXPIRES")?;
+    writeln!(tw, "ID\tNAME\tCREATED\tLAST USED\tEXPIRES")?;
 
     for token in tokens {
         let last_used = token
@@ -34,7 +35,8 @@ pub async fn list(
 
         writeln!(
             tw,
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
+            token.id,
             token.name,
             token.created_at.date(),
             last_used,
@@ -47,14 +49,41 @@ pub async fn list(
     Ok(())
 }
 
-pub async fn create(client: &ApiClient, name: String) -> anyhow::Result<()> {
+pub async fn create(
+    client: &ApiClient,
+    name: String,
+    expires_in_days: Option<u32>,
+) -> anyhow::Result<()> {
     let response = client
-        .post::<_, CreateTokenResponse>("/api/v1/auth/tokens", &CreateTokenRequest { name })
+        .post::<_, CreateTokenResponse>(
+            "/api/v1/auth/tokens",
+            &CreateTokenRequest {
+                name,
+                expires_in_days,
+            },
+        )
         .await?;
 
-    println!("Created token {}", response.name);
+    match response.expires_at {
+        Some(at) => println!(
+            "Created token {}, which expires on {}",
+            response.name,
+            at.date()
+        ),
+        None => println!("Created token {}, which never expires", response.name),
+    }
     println!("Save your token since it is only printed once and can't be retrieved again");
     println!("{}", response.token);
+
+    Ok(())
+}
+
+pub async fn revoke(client: &ApiClient, id: Uuid) -> anyhow::Result<()> {
+    client
+        .delete_no_content(&format!("/api/v1/users/me/tokens/{id}"))
+        .await?;
+
+    println!("Revoked token {id}. Anything signed in with it has been signed out.");
 
     Ok(())
 }
