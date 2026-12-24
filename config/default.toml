@@ -9,6 +9,11 @@ bind       = "0.0.0.0:3000"
 grpc_bind  = "0.0.0.0:9001"
 public_url = "https://localhost:9001"
 web_url    = "http://localhost:3000"
+# If the REST API is behind a reverse proxy, set this to the proxy's address or
+# range, such as "127.0.0.1, 172.16.0.0/12". The proxy must send X-Forwarded-For.
+# Without it, everyone shares one limit on wrong passwords, so one person's
+# guessing can stop others from logging in.
+trusted_proxies = ""
 # TLS for the gRPC gateway. Lore clients need it unless public_url is
 # http://localhost. If unset, the certs from `just certs` are used when present,
 # and plaintext otherwise. Set both to "" to always use plaintext, for example

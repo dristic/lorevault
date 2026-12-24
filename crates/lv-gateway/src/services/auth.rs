@@ -65,11 +65,17 @@ async fn require_current(
     state: &GatewayState,
     claims: &lv_auth::jwt::Claims,
 ) -> Result<(), Status> {
-    lv_auth::session::current_user(&*state.storage, claims)
+    let user = lv_auth::session::current_user(&*state.storage, claims)
         .await
         .map_err(|e| Status::internal(e.to_string()))?
-        .map(|_| ())
-        .ok_or_else(|| Status::unauthenticated("signed out, log in again"))
+        .ok_or_else(|| Status::unauthenticated("signed out, log in again"))?;
+    if user.must_change_password {
+        // Logging in again is how to change it: the login page asks for it.
+        return Err(Status::unauthenticated(
+            "your password must be changed, log in again",
+        ));
+    }
+    Ok(())
 }
 
 async fn sign_in_with_api_key(state: &GatewayState, api_key: &str) -> Result<UserToken, Status> {
@@ -79,6 +85,9 @@ async fn sign_in_with_api_key(state: &GatewayState, api_key: &str) -> Result<Use
             .map_err(|e| match e {
                 lv_auth::error::AuthError::InvalidCredentials => {
                     Status::unauthenticated("invalid api key")
+                }
+                e @ lv_auth::error::AuthError::PasswordChangeRequired => {
+                    Status::unauthenticated(e.to_string())
                 }
                 e => Status::internal(e.to_string()),
             })?;
@@ -710,6 +719,14 @@ mod tests {
         assert!(!works(&ci_login).await);
         assert!(!works(&ci_scoped).await);
         assert!(works(&other_login).await);
+
+        // Nothing works while the password has to be changed.
+        let mut tx = state.storage.begin().await.unwrap();
+        tx.set_admin_flags(user, false, true).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(!works(&other_login).await);
+        let err = sign_in_with_api_key(&state, "lv_other").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 
     /// Exchanges `user_id`'s identity token for one scoped to `repo_ids` and

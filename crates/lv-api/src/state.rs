@@ -4,7 +4,10 @@ use lv_auth::{jwt::JwtConfig, provider::AuthProvider};
 use lv_lore_client::LoreClient;
 use lv_storage::Storage;
 
-use crate::config::Settings;
+use crate::{
+    config::Settings,
+    login_limit::{LoginLimiter, TrustedProxies},
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -14,6 +17,8 @@ pub struct AppState {
     pub jwt: Arc<JwtConfig>,
     /// `None` when no lore-server is configured.
     pub lore: Option<LoreClient>,
+    pub login_limiter: Arc<LoginLimiter>,
+    pub trusted_proxies: TrustedProxies,
 }
 
 impl AppState {
@@ -35,12 +40,15 @@ impl AppState {
             }
             None => None,
         };
+        let trusted_proxies = TrustedProxies::parse(&config.server.trusted_proxies)?;
         Ok(Self {
             config,
             storage,
             auth,
             jwt,
             lore,
+            login_limiter: Arc::default(),
+            trusted_proxies,
         })
     }
 }

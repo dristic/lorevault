@@ -1291,6 +1291,7 @@ dependencies = [
  "config",
  "hex",
  "hyper",
+ "ipnet",
  "lv-api-types",
  "lv-auth",
  "lv-core",
