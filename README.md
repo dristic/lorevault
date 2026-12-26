@@ -27,7 +27,7 @@ A bootstrap admin user is created on first run (`admin` / `lorevault` by default
 
 ## Local Development
 
-**Prerequisites:** `cargo`, `sqlx-cli`
+**Prerequisites:** `cargo`, `protoc`, `sqlx-cli`
 
 ```bash
 # 1. Run database migrations (creates ./data/lorevault.db if it doesn't exist)
@@ -39,7 +39,7 @@ cargo run -p lv-api
 
 No external services are required — LoreVault runs against a single SQLite file. The REST API is available at `http://localhost:3000` and the gRPC gateway at `localhost:9001`.
 
-Configuration is loaded from `config/default.toml`. Override locally by creating `config/local.toml` (git-ignored) or via environment variables prefixed with `LV__` (e.g. `LV__AUTH__JWT_SECRET=...`).
+Configuration is loaded from `config/default.toml`. Override locally by creating `config/local.toml` (git-ignored) or via environment variables prefixed with `LV__` (e.g. `LV__DATABASE__URL=...`).
 
 ---
 

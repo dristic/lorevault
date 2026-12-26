@@ -40,6 +40,7 @@ crates/
   lv-storage/         Storage abstraction trait (Storage/StorageTx)
   lv-storage-sqlite/  SQLite implementation of lv-storage (sqlx)
   lv-gateway/         Tonic gRPC server implementing the auth/identity side of the Lore protocol
+  lv-lore-client/     Read-only gRPC client for browsing repos on lore-server
   lv-api/             Axum REST API: user/repo management, auth endpoints
   lv-api-types/       Wire-format request/response types shared by lv-api and lv-cli
   lv-cli/             `lorevault` CLI client for the REST API
@@ -61,13 +62,14 @@ crates/
 ## Data Model (high level)
 
 ```
-users            id, username, email, password_hash
+users            id, username, email, is_admin, session_version
+user_identities  user_id, provider, provider_uid, credential_json   -- password hashes live here
 api_tokens       id, user_id, token_hash, scopes, expires_at
 repositories     id, owner_id, name, visibility, default_branch   -- owner is always a user
 repo_permissions repo_id, user_id, role (admin|write|read)
 ```
 
-Repository rows are created/deleted only via lore-server's ReBAC gRPC callbacks (`lv-gateway/src/services/rebac.rs`), never directly through the REST API — that keeps LoreVault's permission metadata from drifting out of sync with the repos lore-server actually manages. `lv-api`'s repo routes are read-only.
+Repository rows are created/deleted only via lore-server's ReBAC gRPC callbacks (`lv-gateway/src/services/rebac.rs`), never directly through the REST API — that keeps LoreVault's permission metadata from drifting out of sync with the repos lore-server actually manages. `lv-api`'s repo routes can read repos and add or remove collaborators, but not create or delete repos.
 
 Branches, revisions, chunks (CAS), and file locks are *not* tracked here — that VCS-level data lives entirely on the external `lore-server`; `lv-storage` only holds LoreVault's own account/permission metadata.
 
@@ -77,7 +79,7 @@ SSH key auth (an `ssh_keys` table) was scaffolded early on but never wired up an
 
 `lv-gateway` implements the **auth/identity side** of the Lore protocol that lore-server calls into — it does not implement the VCS protocol itself (repos, branches, CAS chunks, locks), which lore-server owns and serves directly:
 
-- **UrcAuthApi** (`proto/auth_api.proto`) — exchanges API keys/external tokens for short-lived JWTs, mints multi-resource-scoped tokens, resolves per-repo permissions (`CheckUserPermission`), and drives the browser-based CLI login flow (`StartAuthSession` / `GetAuthSession`). Several methods (`RefreshAuthSession`, `VerifyUser`, `LookupUserPermissions`, `GetUserInfo`, `GetUserId`, `GetProviderUserId`) are still stubbed as `unimplemented`.
+- **UrcAuthApi** (`proto/auth_api.proto`) — exchanges API keys/external tokens for short-lived JWTs, mints multi-resource-scoped tokens, resolves per-repo permissions (`CheckUserPermission`, `LookupUserPermissions`), and drives the browser-based CLI login flow (`StartAuthSession` / `GetAuthSession`). Several methods (`RefreshAuthSession`, `VerifyUser`, `GetUserInfo`, `GetUserId`, `GetProviderUserId`) are still stubbed as `unimplemented`.
 - **RebacApi** (`proto/rebac_api.proto`) — lore-server calls back into this on repo create/delete so LoreVault's `repositories`/`repo_permissions` tables stay in sync with what lore-server actually manages (see `lv-gateway/src/services/rebac.rs`).
 - **EnvironmentService** (`proto/environment.proto` and `proto/lore/environment/v1/environment.proto` — legacy and current wire versions) — tells the Lore CLI which `auth_url` to use.
 
@@ -85,7 +87,7 @@ Most calls require an `Authorization: Bearer <jwt>` metadata header (validated v
 
 ## Local Development
 
-Requires: `cargo`, `sqlx-cli`
+Requires: `cargo`, `protoc`, `sqlx-cli`
 
 ```bash
 # Run migrations (creates ./data/lorevault.db if it doesn't exist)
@@ -101,7 +103,7 @@ Environment is configured via `config/local.toml` (see `config/default.toml` for
 
 ## Key Conventions
 
-- All database queries use `sqlx` compile-time checked macros (`query!`, `query_as!`).
+- Database queries use `sqlx`'s runtime functions (`query`, `query_as`), not the compile-time checked macros, so cover each new query with a test in `lv-storage-sqlite/tests/storage.rs`.
 - Secrets (tokens, passwords) are **never** stored plaintext; use Argon2 for passwords, SHA-256 for token hashes.
 - Ownership is enforced at the storage layer: every query includes `repo_id` or `owner_id`, never relying on application-level filtering alone.
 - gRPC errors map to `tonic::Status`; REST errors serialize to `{ "error": "...", "code": "..." }`.

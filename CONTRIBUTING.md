@@ -22,7 +22,7 @@ hello@lorevault.dev.
 ## Development Setup
 
 ```bash
-# Prerequisites: cargo, sqlx-cli
+# Prerequisites: cargo, protoc, sqlx-cli
 sqlx migrate run --database-url sqlite:./data/lorevault.db
 cargo run -p lv-api
 ```
@@ -37,7 +37,8 @@ and override as needed.
 - `cargo fmt` before every commit
 - No `unwrap()` or `expect()` in library code — propagate errors with `?`
 - `tracing::instrument` on every public async function in service layers
-- Compile-time SQL checking via `sqlx` macros — run `cargo sqlx prepare` if you change queries
+- SQL is not checked at compile time — cover new or changed queries with tests in
+  `lv-storage-sqlite/tests/storage.rs`
 
 ## Pull Request Guidelines
 
